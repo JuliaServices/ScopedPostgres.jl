@@ -1,5 +1,6 @@
 using Test, Dates, ScopedPostgres, DBInterface
 using ScopedPostgres: Postgres
+using Durations: Timestamp
 const SP = ScopedPostgres
 
 const conn_reset = ErrorException("tls read failed: unexpected TLS failure [SystemError: read: Connection reset by peer]")
@@ -31,6 +32,9 @@ const stale_row_shape = _pg_error("0A000", "cached plan must not change result t
     @test SP._normalize_params((Date(2026, 7, 19),)) == ["2026-07-19"]
     @test SP._normalize_params((DateTime(2026, 7, 19, 12, 34, 56),)) == ["2026-07-19T12:34:56"]
     @test SP._normalize_params((DateTime(2026, 7, 19, 12, 34, 56, 7),)) == ["2026-07-19T12:34:56.007"]
+    micro(us) = Timestamp{Microsecond}(2026, 7, 19, 12, 34, 56) + Microsecond(us)
+    @test SP._normalize_params((micro(0), micro(7_000), micro(7_008))) ==
+        ["2026-07-19T12:34:56", "2026-07-19T12:34:56.007", "2026-07-19T12:34:56.007008"]
     @test SP._normalize_params(([1, 2, 3],)) == ["{1, 2, 3}"]
     @test isequal(SP._normalize_params((nothing, missing, true)), [missing, missing, "true"])
     @test SP._normalize_params(ntuple(identity, 26)) == string.(1:26)

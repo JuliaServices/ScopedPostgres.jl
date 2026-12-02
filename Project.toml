@@ -6,12 +6,14 @@ authors = ["Jacob Quinn and contributors"]
 [deps]
 DBInterface = "a10d1c49-ce27-4219-8d33-6db1a4562965"
 Dates = "ade2ca70-3891-5945-98fb-dc099432e06a"
+Durations = "41ac09f5-0a95-4810-aa18-c88bf48ee130"
 Postgres = "8f23287e-300e-4f50-bc2b-9f1dfe95da84"
 Sockets = "6462fe0b-24de-5631-8697-dd941f90decc"
 
 [compat]
 DBInterface = "2.5"
 Dates = "1"
+Durations = "1.2"
 Postgres = "2.8"
 Sockets = "1"
 julia = "1.12"
