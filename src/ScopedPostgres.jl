@@ -11,6 +11,7 @@ The code is written to compile with `juliac --trim=safe`.
 module ScopedPostgres
 
 using Dates, Postgres, DBInterface, Sockets
+using Durations: Timestamp
 using Base.ScopedValues: ScopedValue, @with
 
 # The concrete connection and statement types, so pool code stays statically typed.
@@ -847,6 +848,18 @@ function _pg_datetime_string(dt::DateTime)::String
     return ms == 0 ? base : string(base, '.', lpad3(ms))
 end
 
+# The same text for a microsecond `Timestamp`, the precision PostgreSQL stores: no
+# fraction for a whole second, three digits for a whole millisecond, six otherwise. A
+# value with no sub-millisecond part prints exactly as the `DateTime` text above.
+function _pg_datetime_string(t::Timestamp{Microsecond})::String
+    base = string(lpad4(Dates.year(t)), '-', lpad2(Dates.month(t)), '-', lpad2(Dates.day(t)),
+                  'T', lpad2(Dates.hour(t)), ':', lpad2(Dates.minute(t)), ':', lpad2(Dates.second(t)))
+    micros = mod(Dates.value(t), 1_000_000)
+    micros == 0 && return base
+    micros % 1000 == 0 && return string(base, '.', lpad3(micros ÷ 1000))
+    return string(base, '.', lpad(micros, 6, '0'))
+end
+
 lpad2(x::Int)::String = x < 10 ? string('0', x) : string(x)
 lpad3(x::Int)::String = x < 10 ? string("00", x) : x < 100 ? string('0', x) : string(x)
 lpad4(x::Int)::String = x < 10 ? string("000", x) : x < 100 ? string("00", x) : x < 1000 ? string('0', x) : string(x)
@@ -862,11 +875,12 @@ lpad4(x::Int)::String = x < 10 ? string("000", x) : x < 100 ? string("00", x) : 
     p isa Bool && return Postgres._param(p)
     p isa Date && return _pg_date_string(p)
     p isa DateTime && return _pg_datetime_string(p)
+    p isa Timestamp{Microsecond} && return _pg_datetime_string(p)
     p isa Vector{UInt8} && return Postgres._param(p)
     p isa Vector{String} && return Postgres._param(p)
     p isa Vector{Int} && return Postgres._param(p)
     p isa Vector{Float64} && return Postgres._param(p)
-    throw(ArgumentError("unsupported query parameter type: pass a String, Int, Int32, Float64, Bool, Date, DateTime, Vector{UInt8}, or a Vector of String, Int, or Float64"))
+    throw(ArgumentError("unsupported query parameter type: pass a String, Int, Int32, Float64, Bool, Date, DateTime, Timestamp{Microsecond}, Vector{UInt8}, or a Vector of String, Int, or Float64"))
 end
 
 @noinline function _normalize_params(@nospecialize(params))::Union{Nothing, Vector{Union{String, Missing}}}
