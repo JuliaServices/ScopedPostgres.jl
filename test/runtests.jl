@@ -218,6 +218,18 @@ else
                 @test SP.query(@NamedTuple{n::Int}, "SELECT \$1::int + 1 AS n", (41,)).n == 42
             end
 
+            @testset "omitted and empty statement parameters" begin
+                Row = @NamedTuple{n::Int}
+                SP.with_db_connection() do
+                    @test SP.query(Row, "SELECT 1 AS n").n == 1
+                    @test SP.queryall(Row, "SELECT 1 AS n", ()) == [(n = 1,)]
+                    @test SP.query(Row, "SELECT \$1::int AS n", (2,)).n == 2
+                    @test_throws Postgres.PostgresInterfaceError SP.query(Row, "SELECT \$1::int AS n")
+                    @test SP.query(Row, "SELECT 1 AS n", nothing).n == 1
+                    @test SP.query(Row, "SELECT \$1::int AS n", (3,)).n == 3
+                end
+            end
+
             @testset "transactions" begin
                 @test_throws ErrorException SP.transaction() do
                     SP.execute("INSERT INTO scopedpostgres_items (id, name) VALUES ('c', 'Charlie')")

@@ -428,6 +428,17 @@ function _reusable_after_error(conn::PgConnection, @nospecialize(e))
     end
 end
 
+# Share checkout cleanup across callbacks. Only the body of a checkout
+# needs to specialize on the user function's type.
+@noinline function _finish_checkout!(pool::DBPool, conn::PgConnection, reusable::Bool)
+    if reusable
+        pool.draining[] || _mark_released!(conn)
+        _release_connection!(pool, conn)
+    else
+        _discard_connection!(pool, conn)
+    end
+end
+
 """
     with_db_connection(f; forcenew = false)
 
@@ -451,12 +462,7 @@ function with_db_connection(f::F; forcenew::Bool=false) where {F}
         reusable = _reusable_after_error(conn, e)
         rethrow()
     finally
-        if reusable
-            pool.draining[] || _mark_released!(conn)
-            _release_connection!(pool, conn)
-        else
-            _discard_connection!(pool, conn)
-        end
+        _finish_checkout!(pool, conn, reusable)
     end
 end
 
@@ -905,13 +911,22 @@ end
 
 end
 
-function _query_once(::Type{T}, sql::String, params=nothing; forcenew::Bool=false) where {T}
+# Postgres reads these bindings into the statement's own parameter buffer.
+# Use one read-only empty input for statements without parameters, so the
+# checkout and driver only need one specialization per result type.
+const _EMPTY_PARAMS = Union{String,Missing}[]
+
+function _execute_once(::Type{T}, sql::String, params; forcenew::Bool=false) where {T}
     _count_query!()
-    # Count the decoded rows, rather than reading "no rows" from an error, which a row
-    # type's own constructor could also throw.
-    rows = with_db_connection(; forcenew) do
-        return execute_prepared(_get_db_connection(), sql, params, Vector{T})
+    bindings = params === nothing ? _EMPTY_PARAMS : params
+    with_db_connection(; forcenew) do
+        return execute_prepared(_get_db_connection(), sql, bindings, T)
     end
+end
+
+function _query_once(::Type{T}, sql::String, params; forcenew::Bool=false) where {T}
+    # Count decoded rows, since a row constructor can itself throw a "no rows" error.
+    rows = _execute_once(Vector{T}, sql, params; forcenew)
     length(rows) > 1 && throw(ArgumentError(
         "query returned $(length(rows)) rows; use queryall for more than one"))
     return isempty(rows) ? nothing : rows[1]
@@ -936,13 +951,6 @@ function query(::Type{T}, sql::String, @nospecialize(params=nothing)) where {T}
     end
 end
 
-function _queryall_once(::Type{T}, sql::String, params=nothing; forcenew::Bool=false) where {T}
-    _count_query!()
-    with_db_connection(; forcenew) do
-        return execute_prepared(_get_db_connection(), sql, params, Vector{T})
-    end
-end
-
 """
     queryall(T, sql, params = nothing) -> Vector{T}
 
@@ -951,17 +959,10 @@ Run `sql` with `params`, like [`query`](@ref), and decode every row as a `T`.
 function queryall(::Type{T}, sql::String, @nospecialize(params=nothing)) where {T}
     params = _normalize_params(params)
     try
-        return _queryall_once(T, sql, params)
+        return _execute_once(Vector{T}, sql, params)
     catch e
         _should_retry(e, sql) || rethrow()
-        return _queryall_once(T, sql, params; forcenew=true)
-    end
-end
-
-function _execute_once(sql::String, params=nothing; forcenew::Bool=false)
-    _count_query!()
-    with_db_connection(; forcenew) do
-        return execute_prepared(_get_db_connection(), sql, params, Any)
+        return _execute_once(Vector{T}, sql, params; forcenew=true)
     end
 end
 
@@ -972,8 +973,8 @@ end
 # statement_cache_maxsize, re-prepared transparently after a reconnect), so
 # the steady state is ONE round trip per query. Statements are session-scoped
 # server-side and die with the connection, as does the driver's cache.
-function execute_prepared(conn::PgConnection, sql::String, params, ::Type{T}) where {T}
-    stmt = try
+@noinline function _prepare(conn::PgConnection, sql::String)
+    return try
         # assert the concrete statement type: prepare's return otherwise widens
         # under --trim, making the execute call below dynamic
         DBInterface.prepare(conn, sql)::PgStatement
@@ -982,6 +983,10 @@ function execute_prepared(conn::PgConnection, sql::String, params, ::Type{T}) wh
         # this failure is safe to retry for ANY statement
         e isa Exception ? throw(StatementNotRun(e)) : rethrow()
     end
+end
+
+function execute_prepared(conn::PgConnection, sql::String, params, ::Type{T}) where {T}
+    stmt = _prepare(conn, sql)
     return DBInterface.execute(stmt, params, T)
 end
 
@@ -993,10 +998,10 @@ Run `sql` with `params`, like [`query`](@ref), for statements whose rows you do 
 function execute(sql::String, @nospecialize(params=nothing))
     params = _normalize_params(params)
     try
-        return _execute_once(sql, params)
+        return _execute_once(Any, sql, params)
     catch e
         _should_retry(e, sql) || rethrow()
-        return _execute_once(sql, params; forcenew=true)
+        return _execute_once(Any, sql, params; forcenew=true)
     end
 end
 
