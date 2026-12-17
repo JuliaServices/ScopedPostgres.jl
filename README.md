@@ -94,8 +94,16 @@ before returning for this reason.
 | `statement_cache_maxsize` | `1024` | Prepared statements each connection keeps. |
 | `prefer_ipv4` | `false` | Connect to the host's IPv4 address, keeping the name for TLS (SNI). |
 | `time_zone` | `"UTC"` | Session time zone (`nothing`: the server's). |
+| `statement_timeout_ms` | `nothing` | Abort statements running longer than this many milliseconds. |
+| `lock_timeout_ms` | `nothing` | Abort statements waiting longer than this many milliseconds for a lock. |
+| `idle_in_transaction_session_timeout_ms` | `nothing` | Close sessions idle in a transaction for this many milliseconds. |
 | `timestamps_as_text` | `false` | Decode TIMESTAMP and TIMESTAMPTZ as `String`. |
 | `persist` | `false` | Keep the pool open after `f` returns, until `drain!()`. |
+
+Each timeout defaults to the server setting. Pass `0` to turn it off. The pool
+sets the requested timeouts and time zone together when opening a session,
+before the first transaction. A session keeps its settings between checkouts.
+Use `SET LOCAL` for changes that should last only for one transaction.
 
 ## Trimming
 
