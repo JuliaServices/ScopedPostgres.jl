@@ -40,6 +40,9 @@ const stale_row_shape = _pg_error("0A000", "cached plan must not change result t
     @test SP._normalize_params(ntuple(identity, 26)) == string.(1:26)
     @test SP._normalize_params(Any["a", 1]) == ["a", "1"]
     @test SP._normalize_params(()) == Union{String,Missing}[]
+    @test SP._normalize_params(nothing) == Union{String,Missing}[]
+    # One type comes out for every input, so callers are compiled for one parameter type.
+    @test Base.return_types(SP._normalize_params, (Any,)) == [Vector{Union{String,Missing}}]
     @test_throws ArgumentError SP._normalize_params((:symbol,))
     @test SP._normalize_params(ntuple(identity, 40)) == string.(1:40)
 end

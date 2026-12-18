@@ -469,8 +469,9 @@ function _reusable_after_error(conn::PgConnection, @nospecialize(e))
     end
 end
 
-# Share checkout cleanup across callbacks. Only the body of a checkout
-# needs to specialize on the user function's type.
+# Give a checked-out connection back to the pool, or close it when it cannot be
+# reused. Kept out of line: `with_db_connection` is compiled once for each function
+# passed to it, and this part is the same for all of them.
 @noinline function _finish_checkout!(pool::DBPool, conn::PgConnection, reusable::Bool)
     if reusable
         pool.draining[] || _mark_released!(conn)
@@ -929,8 +930,10 @@ lpad4(x::Int)::String = x < 10 ? string("000", x) : x < 100 ? string("00", x) : 
     throw(ArgumentError("unsupported query parameter type: pass a String, Int, Int32, Float64, Bool, Date, DateTime, Timestamp{Microsecond}, Vector{UInt8}, or a Vector of String, Int, or Float64"))
 end
 
-@noinline function _normalize_params(@nospecialize(params))::Union{Nothing, Vector{Union{String, Missing}}}
-    params === nothing && return nothing
+@noinline function _normalize_params(@nospecialize(params))::Vector{Union{String, Missing}}
+    # No parameters and an empty list are the same input to the driver, so every
+    # statement reaches it with one parameter type.
+    params === nothing && return Union{String, Missing}[]
     params isa Vector{Union{String, Missing}} && return params
     if params isa Tuple
         # `nfields` and `getfield` are builtins, so this loop has no dynamic dispatch
@@ -951,20 +954,18 @@ end
 
 end
 
-# Postgres reads these bindings into the statement's own parameter buffer.
-# Use one read-only empty input for statements without parameters, so the
-# checkout and driver only need one specialization per result type.
-const _EMPTY_PARAMS = Union{String,Missing}[]
-
-function _execute_once(::Type{T}, sql::String, params; forcenew::Bool=false) where {T}
+# Run one statement on a checked-out connection and decode its result as a `T`: a
+# `Vector` of rows, or `Any` for the driver's own result.
+function _execute_once(::Type{T}, sql::String, params::Vector{Union{String, Missing}};
+                       forcenew::Bool=false) where {T}
     _count_query!()
-    bindings = params === nothing ? _EMPTY_PARAMS : params
     with_db_connection(; forcenew) do
-        return execute_prepared(_get_db_connection(), sql, bindings, T)
+        return execute_prepared(_get_db_connection(), sql, params, T)
     end
 end
 
-function _query_once(::Type{T}, sql::String, params; forcenew::Bool=false) where {T}
+function _query_once(::Type{T}, sql::String, params::Vector{Union{String, Missing}};
+                     forcenew::Bool=false) where {T}
     # Count decoded rows, since a row constructor can itself throw a "no rows" error.
     rows = _execute_once(Vector{T}, sql, params; forcenew)
     length(rows) > 1 && throw(ArgumentError(
@@ -1006,17 +1007,12 @@ function queryall(::Type{T}, sql::String, @nospecialize(params=nothing)) where {
     end
 end
 
-# prepare + execute + close! is THREE network round trips per query; over a
-# WAN link to a hosted database that dominates every request. The driver's
-# DBInterface.prepare is itself a per-connection statement cache
-# (conn.statements: repeat calls are a dict hit, LRU-bounded by
-# statement_cache_maxsize, re-prepared transparently after a reconnect), so
-# the steady state is ONE round trip per query. Statements are session-scoped
-# server-side and die with the connection, as does the driver's cache.
+# Look up or prepare the statement for `sql` on `conn`. Kept out of line: it is the
+# same for every result type `execute_prepared` is compiled for.
 @noinline function _prepare(conn::PgConnection, sql::String)
     return try
         # assert the concrete statement type: prepare's return otherwise widens
-        # under --trim, making the execute call below dynamic
+        # under --trim, making the caller's execute call dynamic
         DBInterface.prepare(conn, sql)::PgStatement
     catch e
         # nothing has executed yet — mark it so the retry policy knows
@@ -1025,6 +1021,13 @@ end
     end
 end
 
+# prepare + execute + close! is THREE network round trips per query; over a
+# WAN link to a hosted database that dominates every request. The driver's
+# DBInterface.prepare is itself a per-connection statement cache
+# (conn.statements: repeat calls are a dict hit, LRU-bounded by
+# statement_cache_maxsize, re-prepared transparently after a reconnect), so
+# the steady state is ONE round trip per query. Statements are session-scoped
+# server-side and die with the connection, as does the driver's cache.
 function execute_prepared(conn::PgConnection, sql::String, params, ::Type{T}) where {T}
     stmt = _prepare(conn, sql)
     return DBInterface.execute(stmt, params, T)
