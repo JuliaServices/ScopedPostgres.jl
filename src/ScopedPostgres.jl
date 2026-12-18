@@ -42,6 +42,7 @@ mutable struct DBPool
     statement_cache_maxsize::Int
     prefer_ipv4::Bool
     time_zone::Union{String,Nothing}
+    timeout_settings::Union{String,Nothing}
     timestamps_as_text::Bool
     condition::Threads.Condition
     idle::Vector{PgConnection}
@@ -108,6 +109,10 @@ Keywords:
   the host name for TLS (SNI). Falls back to the name when it does not resolve.
 - `time_zone = "UTC"`: the session time zone set on each new connection (`nothing`
   leaves the server default). TIMESTAMPTZ values are rendered in it.
+- `statement_timeout_ms`, `lock_timeout_ms` and `idle_in_transaction_session_timeout_ms`:
+  PostgreSQL timeouts in milliseconds. The default `nothing` leaves each server
+  setting alone. Use `0` to disable a timeout. These apply to new sessions
+  before the first statement or transaction.
 - `timestamps_as_text = false`: decode TIMESTAMP and TIMESTAMPTZ columns as `String`
   instead of `DateTime`, for programs that parse them themselves.
 """
@@ -115,6 +120,9 @@ function with_db_pool(f, host::String, user::String, password::String, dbname::S
                       persist::Bool = false, limit::Int = 100, idle_evict_seconds::Real = 300.0,
                       application_name::String = "ScopedPostgres", statement_cache_maxsize::Int = 1024,
                       prefer_ipv4::Bool = false, time_zone::Union{String,Nothing} = "UTC",
+                      statement_timeout_ms::Union{Int,Nothing} = nothing,
+                      lock_timeout_ms::Union{Int,Nothing} = nothing,
+                      idle_in_transaction_session_timeout_ms::Union{Int,Nothing} = nothing,
                       timestamps_as_text::Bool = false)
     # The block's queries would otherwise run on the outer pool's connection.
     isassigned(DB_CONNECTION) && throw(ArgumentError(
@@ -138,6 +146,7 @@ function with_db_pool(f, host::String, user::String, password::String, dbname::S
         statement_cache_maxsize,
         prefer_ipv4,
         time_zone,
+        _timeout_settings(statement_timeout_ms, lock_timeout_ms, idle_in_transaction_session_timeout_ms),
         timestamps_as_text,
         Threads.Condition(),
         PgConnection[],
@@ -173,6 +182,40 @@ function pool_stats()
     end
 end
 
+# Only fixed setting names and validated integers enter this SQL. Build it
+# once per pool, so callers do not have to configure or track checkouts.
+function _timeout_settings(stmt, wait, idle)
+    stmt === nothing && wait === nothing && idle === nothing && return nothing
+    settings = String[]
+    for (name, ms) in (("statement_timeout", stmt), ("lock_timeout", wait),
+                       ("idle_in_transaction_session_timeout", idle))
+        ms === nothing && continue
+        0 <= ms <= typemax(Int32) ||
+            throw(ArgumentError("$(name)_ms must be between 0 and $(typemax(Int32))"))
+        push!(settings, "pg_catalog.set_config('$name', '$ms', false) AS $name")
+    end
+    return join(settings, ", ")
+end
+
+function _configure_session!(conn::PgConnection, pool::DBPool)
+    zone = pool.time_zone
+    settings = pool.timeout_settings
+    if settings === nothing
+        zone === nothing || DBInterface.execute(conn, string("SET TIME ZONE '", zone, "'"))
+        return
+    end
+    # Apply all settings in the same round trip, before a transaction can
+    # roll them back or a snapshot can restrict what statements may run.
+    prefix = zone === nothing ? "SELECT " : "SELECT pg_catalog.set_config('TimeZone', '$zone', false), "
+    try
+        DBInterface.execute(conn, string(prefix, settings))
+    catch e
+        # No user statement has reached this connection yet.
+        e isa Exception ? throw(StatementNotRun(e)) : rethrow()
+    end
+    return
+end
+
 function connect(pool::DBPool)::PgConnection
     pool.draining[] && error("Database pool is shutting down")
     # With `prefer_ipv4`, resolve with libc and dial the IPv4 address, keeping TLS
@@ -189,9 +232,7 @@ function connect(pool::DBPool)::PgConnection
     conn = resolved === nothing ?
         _dial_no_sni(pool, pool.host) : _dial_with_sni(pool, resolved, pool.host)
     try
-        # PostgreSQL renders TIMESTAMPTZ values in the session time zone.
-        zone = pool.time_zone
-        zone === nothing || DBInterface.execute(conn, string("SET TIME ZONE '", zone, "'"))
+        _configure_session!(conn, pool)
         if pool.timestamps_as_text
             # TIMESTAMP (1114) and TIMESTAMPTZ (1184) arrive as the server's text.
             conn.type_registry[1114] = Postgres.API.TypeInfo(String, nothing)
@@ -588,13 +629,12 @@ function transaction(f::F; mock::Bool=false) where {F}
                 end
             end
         catch e
-            # A protocol desync or dead socket at BEGIN — before the body ran —
-            # means we drew a corrupted pooled connection (see _connection_ready).
-            # with_db_connection already closed it; the whole transaction is safe
-            # to retry exactly once on a guaranteed-fresh connection.
-            # A caller holding a connection would get the same broken one back.
+            # A connection failure during session setup or BEGIN leaves the
+            # body untouched. Retry once on a fresh connection, unless the
+            # caller holds a connection that the retry would have to reuse.
+            cause = _pg_cause(e)
             retryable = attempt == 1 && !begun[] && !isassigned(DB_CONNECTION) &&
-                (_is_connection_error(e) || _is_stale_session_error(e))
+                (_is_connection_error(cause) || _is_stale_session_error(cause))
             retryable || rethrow()
         end
     end

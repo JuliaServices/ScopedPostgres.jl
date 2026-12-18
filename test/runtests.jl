@@ -79,8 +79,14 @@ end
             (1024, false, "UTC", false)
     end
     for bad in ((; limit = 0), (; idle_evict_seconds = -1), (; statement_cache_maxsize = 0),
+                (; statement_timeout_ms = -1), (; lock_timeout_ms = -1),
+                (; idle_in_transaction_session_timeout_ms = -1),
                 (; time_zone = "UTC'; DROP TABLE users; --"))
         @test_throws ArgumentError SP.with_db_pool(() -> nothing, "localhost", "user", "password", "database"; bad...)
+    end
+    if Sys.WORD_SIZE > 32
+        @test_throws ArgumentError SP.with_db_pool(identity, "localhost", "user", "password", "database";
+            statement_timeout_ms = Int(typemax(Int32)) + 1)
     end
     @test_throws ErrorException SP.query(Int, "SELECT 1")
     @test_throws ErrorException SP.current_connection()
@@ -370,6 +376,60 @@ else
                 "2026-01-01 20:04:05-07"
             @test SP.query(@NamedTuple{name::String}, "SELECT current_setting('application_name') AS name").name ==
                 "scopedpostgres-test"
+        end
+
+        @testset "session timeouts precede the first transaction" begin
+            values_sql = """
+                SELECT current_setting('statement_timeout') AS stmt,
+                       current_setting('lock_timeout') AS wait,
+                       current_setting('idle_in_transaction_session_timeout') AS idle,
+                       current_setting('TimeZone') AS zone"""
+            Setting = @NamedTuple{stmt::String, wait::String, idle::String, zone::String}
+            settings() = SP.query(Setting, values_sql)
+            with_test_pool(; limit = 1, time_zone = "America/Denver", statement_timeout_ms = 30_000,
+                            lock_timeout_ms = 1234, idle_in_transaction_session_timeout_ms = 0) do
+                expected = (stmt = "30s", wait = "1234ms", idle = "0", zone = "America/Denver")
+                @test_throws ErrorException SP.transaction() do
+                    @test settings() == expected
+                    SP.execute("SET LOCAL lock_timeout = 2345")
+                    @test settings().wait == "2345ms"
+                    error("roll back")
+                end
+                @test settings() == expected
+                @test SP.with_db_connection(settings; forcenew = true) == expected
+                @test SP.read_snapshot(settings) == expected
+                # Session configuration must not count as an application statement.
+                SP.with_query_counter() do
+                    @test SP.with_db_connection(settings; forcenew = true) == expected
+                    @test SP.query_count() == 1
+                end
+            end
+            with_test_pool(; time_zone = nothing) do
+                defaults = settings()
+                with_test_pool(; time_zone = nothing, lock_timeout_ms = 1234) do
+                    @test SP.read_snapshot(settings) == merge(defaults, (wait = "1234ms",))
+                end
+            end
+        end
+
+        @testset "a failed session setup returns the slot without running the body" begin
+            with_test_pool(; limit = 1, time_zone = "Invalid/Zone", lock_timeout_ms = 500) do
+                reached = Ref(false)
+                for _ in 1:2
+                    err = try
+                        SP.transaction() do
+                            reached[] = true
+                        end
+                        nothing
+                    catch e
+                        e
+                    end
+                    @test err isa SP.StatementNotRun
+                    @test SP.sqlstate(err) == "22023"
+                    @test !reached[]
+                    @test SP.pool_stats() == (limit = 1, in_use = 0, in_pool = 0)
+                end
+            end
         end
 
         @testset "a pool cannot open inside another pool's connection" begin
