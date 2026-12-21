@@ -6,7 +6,7 @@ connections that a scope carries: [`with_db_pool`](@ref) sets the pool for a blo
 code, and [`query`](@ref), [`queryall`](@ref), [`execute`](@ref), [`transaction`](@ref),
 and [`read_snapshot`](@ref) inside it check a connection out, use it, and give it back.
 Queries that fail before they could have run are retried once on a fresh connection.
-The code is written to compile with `juliac --trim=safe`.
+The native build tests track trim diagnostics from PostgreSQL driver dependencies.
 """
 module ScopedPostgres
 
@@ -611,54 +611,41 @@ function read_snapshot(f::F; mock::Bool=false) where {F}
     end
 end
 
-const _SAVEPOINT_NAME_RE = r"^[A-Za-z_][A-Za-z0-9_]{0,62}$"
-const _SAVEPOINT_SEQ = Threads.Atomic{Int}(0)
+const _SAVEPOINT_NAME_RE = r"\A[A-Za-z_][A-Za-z0-9_]{0,62}\z"
 
 """
     savepoint(f, name = nothing)
 
-Run `f()` inside a PostgreSQL savepoint on the current [`transaction`](@ref)'s
-connection. When `f()` returns, the savepoint is released and its result is
-returned. When `f()` throws, the savepoint is rolled back and released so the
-surrounding transaction can continue cleanly, and the error from `f` is
-rethrown. If rolling back the savepoint itself fails (for example on a broken
-connection), an `ErrorException` summarizing both failures is thrown.
+Run `f()` inside a [PostgreSQL savepoint](https://www.postgresql.org/docs/current/sql-savepoint.html)
+on the current [`transaction`](@ref)'s connection. Release it on success and
+return the result. If the block throws or leaves the transaction aborted, roll
+back the block and rethrow the error so the caller can continue the transaction.
 
-Must be called inside a [`transaction`](@ref) (throws `ArgumentError`
-otherwise). When `name` is omitted, a unique identifier (`sp_1`, `sp_2`, ...) is
-generated so nested `savepoint` blocks do not shadow each other. Custom names
-must be valid unquoted PostgreSQL identifiers (1 to 63 ASCII letters, digits, or
-underscores, starting with a letter or underscore).
+Requires an active transaction. Names may contain 1 to 63 ASCII letters, digits
+or underscores and cannot start with a digit. Nested calls can use the same name.
 """
 function savepoint(f::F, name::Union{AbstractString,Nothing} = nothing) where {F}
-    IN_TRANSACTION[] || throw(ArgumentError("savepoint must be called inside a transaction"))
-    sp = if name === nothing
-        "sp_" * string(Threads.atomic_add!(_SAVEPOINT_SEQ, 1) + 1)
-    else
-        s = String(name)
-        occursin(_SAVEPOINT_NAME_RE, s) || throw(ArgumentError(
-            "savepoint name must be a valid PostgreSQL identifier (1-63 ASCII letters, digits, or underscores)"))
-        s
-    end
+    in_transaction() || throw(ArgumentError("savepoint must be called inside a transaction"))
+    # PostgreSQL restores an older savepoint of the same name on RELEASE.
+    label = name === nothing ? "scopedpostgres" : String(name)
+    occursin(_SAVEPOINT_NAME_RE, label) || throw(ArgumentError("invalid savepoint name"))
+    sp = "\"" * label * "\""
     conn = _get_db_connection()
     DBInterface.execute(conn, "SAVEPOINT " * sp)
-    local result
     try
         result = f()
+        # RELEASE can itself fail if the block caught a database error.
+        DBInterface.execute(conn, "RELEASE SAVEPOINT " * sp)
+        return result
     catch err
         try
             DBInterface.execute(conn, "ROLLBACK TO SAVEPOINT " * sp)
             DBInterface.execute(conn, "RELEASE SAVEPOINT " * sp)
         catch recovery_err
-            throw(ErrorException(
-                (("savepoint rollback failed after error (" * error_brief(err)) * "): ") *
-                error_brief(recovery_err)
-            ))
+            error("savepoint recovery failed after " * error_brief(err) * ", " * error_brief(recovery_err))
         end
         rethrow()
     end
-    DBInterface.execute(conn, "RELEASE SAVEPOINT " * sp)
-    return result
 end
 
 "A read started by [`spawn_read`](@ref); `fetch` returns its `T` result."
@@ -859,18 +846,15 @@ raw column values (such as emails, phone numbers, or token digests). Pass
 `include_detail = true` when detailed constraint diagnostics are safe to log.
 """
 @noinline function error_brief(@nospecialize(e); include_detail::Bool = false)::String
-    s = if e isa Postgres.API.Error
-        d = include_detail ? e.detail : nothing
-        if d isa String && !isempty(d)
-            (((("PG " * e.code) * ": ") * e.message) * " (") * d * ")"
-        else
-            (("PG " * e.code) * ": ") * e.message
-        end
+    cause = _pg_cause(e)
+    s = if cause isa Postgres.API.Error
+        msg = "PG " * cause.code * ": " * cause.message
+        d = cause.detail
+        include_detail && d isa String && !isempty(d) ? msg * " (" * d * ")" : msg
     elseif e isa Postgres.PostgresInterfaceError
         e.msg
     elseif e isa StatementNotRun
-        c = e.cause
-        c isa Postgres.API.Error ? (("PG " * c.code) * ": ") * c.message : "statement not run"
+        "statement not run"
     elseif e isa ArgumentError
         m = e.msg
         m isa String ? m : m isa SubString{String} ? String(m) : "invalid argument"
@@ -929,10 +913,8 @@ function pg_datetime_string(t::Timestamp{Microsecond})::String
     return string(base, '.', lpad(micros, 6, '0'))
 end
 
-# Backwards-compatible internal aliases.
-_pg_date_string(d::Date)::String = pg_date_string(d)
-_pg_datetime_string(dt::DateTime)::String = pg_datetime_string(dt)
-_pg_datetime_string(t::Timestamp{Microsecond})::String = pg_datetime_string(t)
+const _pg_date_string = pg_date_string
+const _pg_datetime_string = pg_datetime_string
 
 lpad2(x::Int)::String = x < 10 ? string('0', x) : string(x)
 lpad3(x::Int)::String = x < 10 ? string("00", x) : x < 100 ? string('0', x) : string(x)
@@ -950,161 +932,26 @@ function _write_pg_quoted_string(io::IOBuffer, value::String)
     return nothing
 end
 
-function _pg_nullable_text_array(values::Vector{Union{String,Nothing}})::String
+# Only strings require quoting. Bare NULL represents a missing element, whereas
+# a string containing the word NULL must survive as text.
+function _array_param(values::Vector{T})::String where {T}
     io = IOBuffer()
     write(io, UInt8('{'))
-    for i in eachindex(values)
+    for (i, v) in enumerate(values)
         i > 1 && write(io, UInt8(','))
-        v = values[i]
-        if v === nothing
+        if v === nothing || v === missing
             write(io, "NULL")
-        else
+        elseif v isa String
             _write_pg_quoted_string(io, v)
-        end
-    end
-    write(io, UInt8('}'))
-    return String(take!(io))
-end
-
-function _pg_nullable_text_array(values::Vector{Union{String,Missing}})::String
-    io = IOBuffer()
-    write(io, UInt8('{'))
-    for i in eachindex(values)
-        i > 1 && write(io, UInt8(','))
-        v = values[i]
-        if v === missing
-            write(io, "NULL")
+        elseif v isa Bool
+            write(io, v ? "true" : "false")
+        elseif v isa Date
+            write(io, pg_date_string(v))
+        elseif v isa DateTime || v isa Timestamp{Microsecond}
+            write(io, pg_datetime_string(v))
         else
-            _write_pg_quoted_string(io, v)
+            write(io, Postgres._param(v))
         end
-    end
-    write(io, UInt8('}'))
-    return String(take!(io))
-end
-
-function _pg_bool_array(values::Vector{Bool})::String
-    io = IOBuffer()
-    write(io, UInt8('{'))
-    for i in eachindex(values)
-        i > 1 && write(io, UInt8(','))
-        write(io, values[i] ? "true" : "false")
-    end
-    write(io, UInt8('}'))
-    return String(take!(io))
-end
-
-function _pg_nullable_bool_array(values::Vector{Union{Bool,Nothing}})::String
-    io = IOBuffer()
-    write(io, UInt8('{'))
-    for i in eachindex(values)
-        i > 1 && write(io, UInt8(','))
-        v = values[i]
-        write(io, v === nothing ? "NULL" : v ? "true" : "false")
-    end
-    write(io, UInt8('}'))
-    return String(take!(io))
-end
-
-function _pg_nullable_int_array(values::Vector{Union{Int,Nothing}})::String
-    io = IOBuffer()
-    write(io, UInt8('{'))
-    for i in eachindex(values)
-        i > 1 && write(io, UInt8(','))
-        v = values[i]
-        write(io, v === nothing ? "NULL" : string(v))
-    end
-    write(io, UInt8('}'))
-    return String(take!(io))
-end
-
-function _pg_nullable_int32_array(values::Vector{Union{Int32,Nothing}})::String
-    io = IOBuffer()
-    write(io, UInt8('{'))
-    for i in eachindex(values)
-        i > 1 && write(io, UInt8(','))
-        v = values[i]
-        write(io, v === nothing ? "NULL" : string(v))
-    end
-    write(io, UInt8('}'))
-    return String(take!(io))
-end
-
-function _pg_nullable_float_array(values::Vector{Union{Float64,Nothing}})::String
-    io = IOBuffer()
-    write(io, UInt8('{'))
-    for i in eachindex(values)
-        i > 1 && write(io, UInt8(','))
-        v = values[i]
-        write(io, v === nothing ? "NULL" : Postgres._param(v))
-    end
-    write(io, UInt8('}'))
-    return String(take!(io))
-end
-
-function _pg_date_array(values::Vector{Date})::String
-    io = IOBuffer()
-    write(io, UInt8('{'))
-    for i in eachindex(values)
-        i > 1 && write(io, UInt8(','))
-        write(io, pg_date_string(values[i]))
-    end
-    write(io, UInt8('}'))
-    return String(take!(io))
-end
-
-function _pg_nullable_date_array(values::Vector{Union{Date,Nothing}})::String
-    io = IOBuffer()
-    write(io, UInt8('{'))
-    for i in eachindex(values)
-        i > 1 && write(io, UInt8(','))
-        v = values[i]
-        write(io, v === nothing ? "NULL" : pg_date_string(v))
-    end
-    write(io, UInt8('}'))
-    return String(take!(io))
-end
-
-function _pg_datetime_array(values::Vector{DateTime})::String
-    io = IOBuffer()
-    write(io, UInt8('{'))
-    for i in eachindex(values)
-        i > 1 && write(io, UInt8(','))
-        write(io, pg_datetime_string(values[i]))
-    end
-    write(io, UInt8('}'))
-    return String(take!(io))
-end
-
-function _pg_nullable_datetime_array(values::Vector{Union{DateTime,Nothing}})::String
-    io = IOBuffer()
-    write(io, UInt8('{'))
-    for i in eachindex(values)
-        i > 1 && write(io, UInt8(','))
-        v = values[i]
-        write(io, v === nothing ? "NULL" : pg_datetime_string(v))
-    end
-    write(io, UInt8('}'))
-    return String(take!(io))
-end
-
-function _pg_timestamp_array(values::Vector{Timestamp{Microsecond}})::String
-    io = IOBuffer()
-    write(io, UInt8('{'))
-    for i in eachindex(values)
-        i > 1 && write(io, UInt8(','))
-        write(io, pg_datetime_string(values[i]))
-    end
-    write(io, UInt8('}'))
-    return String(take!(io))
-end
-
-function _pg_nullable_timestamp_array(values::Vector{Union{Timestamp{Microsecond},Nothing}})::String
-    io = IOBuffer()
-    write(io, UInt8('{'))
-    for i in eachindex(values)
-        i > 1 && write(io, UInt8(','))
-        v = values[i]
-        write(io, v === nothing ? "NULL" : pg_datetime_string(v))
     end
     write(io, UInt8('}'))
     return String(take!(io))
@@ -1124,22 +971,29 @@ end
     p isa Timestamp{Microsecond} && return pg_datetime_string(p)
     p isa Vector{UInt8} && return Postgres._param(p)
     p isa Vector{String} && return Postgres._param(p)
-    p isa Vector{Union{String,Nothing}} && return _pg_nullable_text_array(p)
-    p isa Vector{Union{String,Missing}} && return _pg_nullable_text_array(p)
+    p isa Vector{Union{String,Nothing}} && return _array_param(p)
+    p isa Vector{Union{String,Missing}} && return _array_param(p)
     p isa Vector{Int} && return Postgres._param(p)
-    p isa Vector{Union{Int,Nothing}} && return _pg_nullable_int_array(p)
+    p isa Vector{Union{Int,Nothing}} && return _array_param(p)
+    p isa Vector{Union{Int,Missing}} && return _array_param(p)
     p isa Vector{Int32} && return Postgres._param(p)
-    p isa Vector{Union{Int32,Nothing}} && return _pg_nullable_int32_array(p)
+    p isa Vector{Union{Int32,Nothing}} && return _array_param(p)
+    p isa Vector{Union{Int32,Missing}} && return _array_param(p)
     p isa Vector{Float64} && return Postgres._param(p)
-    p isa Vector{Union{Float64,Nothing}} && return _pg_nullable_float_array(p)
-    p isa Vector{Bool} && return _pg_bool_array(p)
-    p isa Vector{Union{Bool,Nothing}} && return _pg_nullable_bool_array(p)
-    p isa Vector{Date} && return _pg_date_array(p)
-    p isa Vector{Union{Date,Nothing}} && return _pg_nullable_date_array(p)
-    p isa Vector{DateTime} && return _pg_datetime_array(p)
-    p isa Vector{Union{DateTime,Nothing}} && return _pg_nullable_datetime_array(p)
-    p isa Vector{Timestamp{Microsecond}} && return _pg_timestamp_array(p)
-    p isa Vector{Union{Timestamp{Microsecond},Nothing}} && return _pg_nullable_timestamp_array(p)
+    p isa Vector{Union{Float64,Nothing}} && return _array_param(p)
+    p isa Vector{Union{Float64,Missing}} && return _array_param(p)
+    p isa Vector{Bool} && return _array_param(p)
+    p isa Vector{Union{Bool,Nothing}} && return _array_param(p)
+    p isa Vector{Union{Bool,Missing}} && return _array_param(p)
+    p isa Vector{Date} && return _array_param(p)
+    p isa Vector{Union{Date,Nothing}} && return _array_param(p)
+    p isa Vector{Union{Date,Missing}} && return _array_param(p)
+    p isa Vector{DateTime} && return _array_param(p)
+    p isa Vector{Union{DateTime,Nothing}} && return _array_param(p)
+    p isa Vector{Union{DateTime,Missing}} && return _array_param(p)
+    p isa Vector{Timestamp{Microsecond}} && return _array_param(p)
+    p isa Vector{Union{Timestamp{Microsecond},Nothing}} && return _array_param(p)
+    p isa Vector{Union{Timestamp{Microsecond},Missing}} && return _array_param(p)
     throw(ArgumentError("unsupported query parameter type: pass a String, Int, Int32, Float64, Bool, Date, DateTime, Timestamp{Microsecond}, Vector{UInt8}, or a Vector (optionally nullable) of String, Int, Int32, Float64, Bool, Date, DateTime, or Timestamp{Microsecond}"))
 end
 

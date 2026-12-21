@@ -60,8 +60,13 @@ of `String`, `Int`, `Int32`, `Float64`, `Bool`, `Date`, `DateTime`, or
 `ArgumentError`.
 
 Inside a `transaction`, `savepoint(f, name = nothing)` isolates optional or
-speculative work so a PostgreSQL error rolls back only the savepoint and leaves
-the surrounding transaction usable.
+speculative work. Catch errors outside the block to continue the surrounding
+transaction. PostgreSQL lets nested calls reuse the same [savepoint name](https://www.postgresql.org/docs/current/sql-savepoint.html).
+
+Nullable arrays accept either `Union{T,Nothing}` or `Union{T,Missing}` elements.
+`ScopedPostgres.error_brief(err)` omits PostgreSQL's detail field by default.
+The main message can still contain data. Use `include_detail = true` only when
+the destination can handle sensitive details.
 
 A task started inside `with_db_connection` or `transaction` inherits its connection;
 finish it before the block ends. `spawn_read` inside one of those blocks runs its read

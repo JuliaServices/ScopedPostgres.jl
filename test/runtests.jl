@@ -54,6 +54,9 @@ const stale_row_shape = _pg_error("0A000", "cached plan must not change result t
         ["{2026-07-19T12:34:56,2026-07-19T12:34:56.007008}"]
     @test SP._normalize_params((Union{Timestamp{Microsecond},Nothing}[micro(7_000), nothing],)) ==
         ["{2026-07-19T12:34:56.007,NULL}"]
+    @test SP._normalize_params((Union{Float64,Missing}[], Union{Int32,Missing}[missing, 7],
+        Union{Bool,Missing}[false, missing], Union{Timestamp{Microsecond},Missing}[missing, micro(1)])) ==
+        ["{}", "{NULL,7}", "{false,NULL}", "{NULL,2026-07-19T12:34:56.000001}"]
     @test SP.pg_date_string(Date(2026, 7, 19)) == "2026-07-19"
     @test SP.pg_datetime_string(micro(7_008)) == "2026-07-19T12:34:56.007008"
     @test isequal(SP._normalize_params((nothing, missing, true)), [missing, missing, "true"])
@@ -177,6 +180,9 @@ end
         "duplicate key value violates unique constraint",
         "Key (email)=(secret@example.com) already exists.", (nothing for _ = 1:13)...)
     @test SP.error_brief(detailed_violation) == "PG 23505: duplicate key value violates unique constraint"
+    @test SP.error_brief(SP.StatementNotRun(detailed_violation)) == SP.error_brief(detailed_violation)
+    @test SP.error_brief(SP.StatementNotRun(detailed_violation); include_detail = true) ==
+        SP.error_brief(detailed_violation; include_detail = true)
     @test SP.error_brief(detailed_violation; include_detail = true) ==
         "PG 23505: duplicate key value violates unique constraint (Key (email)=(secret@example.com) already exists.)"
     @test_throws ArgumentError SP.savepoint(() -> 1)
@@ -375,7 +381,33 @@ else
                         e
                     end
                     @test SP.sqlstate(failed_err) == "23505"
-                    # Nested savepoints with auto-generated names commit cleanly.
+                    for name in ("", "bad\n", "two words", repeat("x", 64))
+                        @test_throws ArgumentError SP.savepoint(() -> nothing, name)
+                    end
+                    @test SP.savepoint(() -> 7, "select") == 7
+                    @test SP.savepoint(() -> 8, repeat("z", 63)) == 8
+
+                    # Even if the block swallowed the original error, RELEASE must
+                    # report the aborted transaction and recovery must restore it.
+                    swallowed = try
+                        SP.savepoint() do
+                            try
+                                SP.execute("INSERT INTO scopedpostgres_items (id, name, size) VALUES ('sp_outer', 'Dup', 3)")
+                            catch e
+                                SP.sqlstate(e) == "23505" || rethrow()
+                            end
+                        end
+                    catch e
+                        e
+                    end
+                    @test SP.sqlstate(swallowed) == "25P02"
+                    @test_throws ErrorException SP.savepoint() do
+                        SP.savepoint() do
+                            SP.execute("INSERT INTO scopedpostgres_items (id, name, size) VALUES ('sp_child', 'Nested', 4)")
+                        end
+                        error("undo both")
+                    end
+                    @test SP.query(Item, "SELECT id, name, size FROM scopedpostgres_items WHERE id = 'sp_child'") === nothing
                     val = SP.savepoint() do
                         SP.savepoint("custom_sp_1") do
                             SP.execute("INSERT INTO scopedpostgres_items (id, name, size) VALUES ('sp_nested', 'Nested', 4)")
@@ -388,7 +420,7 @@ else
                 @test SP.query(Item, "SELECT id, name, size FROM scopedpostgres_items WHERE id = 'sp_inner'") === nothing
                 @test SP.query(Item, "SELECT id, name, size FROM scopedpostgres_items WHERE id = 'sp_nested'").size == 4
 
-                # Round-trip nullable text, bool, int, date, and timestamp arrays via unnest.
+                # Round-trip nullable text, bool, int and date arrays via unnest.
                 rows = SP.queryall(@NamedTuple{t::Union{String,Nothing}, b::Bool, n::Union{Int,Nothing}, d::Date},
                     """
                     SELECT t, b, n, d
@@ -405,6 +437,9 @@ else
                     (t = nothing, b = false, n = nothing, d = Date(2026, 7, 20)),
                     (t = "NULL", b = true, n = 30, d = Date(2026, 7, 21)),
                 ]
+                @test SP.query(@NamedTuple{ok::Bool},
+                    "SELECT \$1::timestamp[] IS NOT DISTINCT FROM ARRAY[NULL, timestamp '2026-07-19 00:00:00.000001'] AS ok",
+                    (Union{Timestamp{Microsecond},Missing}[missing, Timestamp{Microsecond}(2026, 7, 19, 0, 0, 0) + Microsecond(1)],)).ok
             end
 
             @testset "counting statements" begin
