@@ -29,6 +29,26 @@ function run_checks()::Bool
         ScopedPostgres.query(Item, "SELECT id, name, size FROM trim_items WHERE id = 'c'") === nothing
     end
     ok &= check("transaction rolls back", rolled_back)
+    sp_ok = ScopedPostgres.transaction() do
+        ScopedPostgres.execute("INSERT INTO trim_items VALUES ('sp1', 'Kept', 1)")
+        inner_failed = try
+            ScopedPostgres.savepoint() do
+                ScopedPostgres.execute("INSERT INTO trim_items VALUES ('sp1', 'Dup', 2)")
+            end
+            false
+        catch e
+            ScopedPostgres.sqlstate(e) == "23505"
+        end
+        inner_ok = ScopedPostgres.savepoint("trim_sp") do
+            ScopedPostgres.query(@NamedTuple{n::Int},
+                "SELECT count(*)::int AS n FROM unnest(\$1::text[], \$2::bool[]) AS v(t, b)",
+                (Union{String,Nothing}["x\"y", nothing], Bool[true, false])).n == 2
+        end
+        return inner_failed && inner_ok
+    end
+    ok &= check("savepoint + nullable/bool array params", sp_ok &&
+        ScopedPostgres.query(Item, "SELECT id, name, size FROM trim_items WHERE id = 'sp1'") !== nothing)
+    ScopedPostgres.execute("DELETE FROM trim_items WHERE id = 'sp1'")
     level = ScopedPostgres.read_snapshot() do
         ScopedPostgres.query(@NamedTuple{level::String},
             "SELECT current_setting('transaction_isolation') AS level").level

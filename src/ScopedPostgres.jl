@@ -6,7 +6,7 @@ connections that a scope carries: [`with_db_pool`](@ref) sets the pool for a blo
 code, and [`query`](@ref), [`queryall`](@ref), [`execute`](@ref), [`transaction`](@ref),
 and [`read_snapshot`](@ref) inside it check a connection out, use it, and give it back.
 Queries that fail before they could have run are retried once on a fresh connection.
-The code is written to compile with `juliac --trim=safe`.
+The native build tests track trim diagnostics from PostgreSQL driver dependencies.
 """
 module ScopedPostgres
 
@@ -62,7 +62,7 @@ const QUERY_COUNTER = ScopedValue{Threads.Atomic{Int}}()
 Run `f()` counting the [`query`](@ref), [`queryall`](@ref), and [`execute`](@ref) calls
 inside it; read the count with [`query_count`](@ref). A retry counts again.
 """
-with_query_counter(f) = @with QUERY_COUNTER => Threads.Atomic{Int}(0) f()
+with_query_counter(f::F) where {F} = @with QUERY_COUNTER => Threads.Atomic{Int}(0) f()
 
 "The number of statements run so far inside the current [`with_query_counter`](@ref), or 0 outside one."
 query_count() = isassigned(QUERY_COUNTER) ? QUERY_COUNTER[][] : 0
@@ -111,11 +111,11 @@ Keywords:
 - `timestamps_as_text = false`: decode TIMESTAMP and TIMESTAMPTZ columns as `String`
   instead of `DateTime`, for programs that parse them themselves.
 """
-function with_db_pool(f, host::String, user::String, password::String, dbname::String, port::Int = 5432;
+function with_db_pool(f::F, host::String, user::String, password::String, dbname::String, port::Int = 5432;
                       persist::Bool = false, limit::Int = 100, idle_evict_seconds::Real = 300.0,
                       application_name::String = "ScopedPostgres", statement_cache_maxsize::Int = 1024,
                       prefer_ipv4::Bool = false, time_zone::Union{String,Nothing} = "UTC",
-                      timestamps_as_text::Bool = false)
+                      timestamps_as_text::Bool = false) where {F}
     # The block's queries would otherwise run on the outer pool's connection.
     isassigned(DB_CONNECTION) && throw(ArgumentError(
         "with_db_pool cannot open inside a with_db_connection or transaction block"))
@@ -603,11 +603,48 @@ a write between them could otherwise leave half old and half new. Inside a
 [`transaction`](@ref), `f()` joins that transaction at its isolation level instead,
 because PostgreSQL sets the level before a transaction's first statement.
 """
-function read_snapshot(f; mock::Bool=false)
+function read_snapshot(f::F; mock::Bool=false) where {F}
     (IN_TRANSACTION[] || mock) && return f()
     return transaction() do
         execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         return f()
+    end
+end
+
+const _SAVEPOINT_NAME_RE = r"\A[A-Za-z_][A-Za-z0-9_]{0,62}\z"
+
+"""
+    savepoint(f, name = nothing)
+
+Run `f()` inside a [PostgreSQL savepoint](https://www.postgresql.org/docs/current/sql-savepoint.html)
+on the current [`transaction`](@ref)'s connection. Release it on success and
+return the result. If the block throws or leaves the transaction aborted, roll
+back the block and rethrow the error so the caller can continue the transaction.
+
+Requires an active transaction. Names may contain 1 to 63 ASCII letters, digits
+or underscores and cannot start with a digit. Nested calls can use the same name.
+"""
+function savepoint(f::F, name::Union{AbstractString,Nothing} = nothing) where {F}
+    in_transaction() || throw(ArgumentError("savepoint must be called inside a transaction"))
+    # PostgreSQL restores an older savepoint of the same name on RELEASE.
+    label = name === nothing ? "scopedpostgres" : String(name)
+    occursin(_SAVEPOINT_NAME_RE, label) || throw(ArgumentError("invalid savepoint name"))
+    sp = "\"" * label * "\""
+    conn = _get_db_connection()
+    DBInterface.execute(conn, "SAVEPOINT " * sp)
+    try
+        result = f()
+        # RELEASE can itself fail if the block caught a database error.
+        DBInterface.execute(conn, "RELEASE SAVEPOINT " * sp)
+        return result
+    catch err
+        try
+            DBInterface.execute(conn, "ROLLBACK TO SAVEPOINT " * sp)
+            DBInterface.execute(conn, "RELEASE SAVEPOINT " * sp)
+        catch recovery_err
+            error("savepoint recovery failed after " * error_brief(err) * ", " * error_brief(recovery_err))
+        end
+        rethrow()
     end
 end
 
@@ -798,21 +835,26 @@ end
 # fully static for any parameter shape. Unsupported element types
 # throw — add a branch to `_param_narrowed` rather than widening a call site.
 """
-    error_brief(e) -> String
+    error_brief(e; include_detail = false) -> String
 
-A short, trim-safe description of a database error for logs: the SQLSTATE, message, and
-detail of a PostgreSQL error, otherwise the message or exception type. At most 1,500
-characters.
+A short, trim-safe description of a database error for logs: the SQLSTATE and
+message of a PostgreSQL error, otherwise the message or exception type. At most
+1,500 characters.
+
+PostgreSQL `DETAIL` payloads are omitted by default because they frequently quote
+raw column values (such as emails, phone numbers, or token digests). Pass
+`include_detail = true` when detailed constraint diagnostics are safe to log.
 """
-@noinline function error_brief(@nospecialize(e))::String
-    s = if e isa Postgres.API.Error
-        d = e.detail
-        string("PG ", e.code, ": ", e.message, d isa String ? string(" (", d, ")") : "")
+@noinline function error_brief(@nospecialize(e); include_detail::Bool = false)::String
+    cause = _pg_cause(e)
+    s = if cause isa Postgres.API.Error
+        msg = "PG " * cause.code * ": " * cause.message
+        d = cause.detail
+        include_detail && d isa String && !isempty(d) ? msg * " (" * d * ")" : msg
     elseif e isa Postgres.PostgresInterfaceError
         e.msg
     elseif e isa StatementNotRun
-        c = e.cause
-        c isa Postgres.API.Error ? string("PG ", c.code, ": ", c.message) : "statement not run"
+        "statement not run"
     elseif e isa ArgumentError
         m = e.msg
         m isa String ? m : m isa SubString{String} ? String(m) : "invalid argument"
@@ -834,14 +876,25 @@ characters.
     return first(s, 1500)
 end
 
-# hand-formatted pg date/timestamp literals: the driver's generic _param falls
-# back to string(::Date/::DateTime), which routes through Dates' dynamic
-# show machinery under --trim
-function _pg_date_string(d::Date)::String
+"""
+    pg_date_string(d::Date) -> String
+
+Format `d` as an ISO-8601 `YYYY-MM-DD` date literal without routing through
+`Dates`' dynamic `show` machinery (safe under `juliac --trim=safe`).
+"""
+function pg_date_string(d::Date)::String
     return string(lpad4(Dates.year(d)), '-', lpad2(Dates.month(d)), '-', lpad2(Dates.day(d)))
 end
 
-function _pg_datetime_string(dt::DateTime)::String
+"""
+    pg_datetime_string(dt::DateTime) -> String
+    pg_datetime_string(t::Timestamp{Microsecond}) -> String
+
+Format `dt` or `t` as an ISO-8601 timestamp literal at PostgreSQL's microsecond
+resolution without routing through `Dates`' dynamic `show` machinery (safe under
+`juliac --trim=safe`).
+"""
+function pg_datetime_string(dt::DateTime)::String
     ms = Dates.millisecond(dt)
     base = string(lpad4(Dates.year(dt)), '-', lpad2(Dates.month(dt)), '-', lpad2(Dates.day(dt)),
                   'T', lpad2(Dates.hour(dt)), ':', lpad2(Dates.minute(dt)), ':', lpad2(Dates.second(dt)))
@@ -851,7 +904,7 @@ end
 # The same text for a microsecond `Timestamp`, the precision PostgreSQL stores: no
 # fraction for a whole second, three digits for a whole millisecond, six otherwise. A
 # value with no sub-millisecond part prints exactly as the `DateTime` text above.
-function _pg_datetime_string(t::Timestamp{Microsecond})::String
+function pg_datetime_string(t::Timestamp{Microsecond})::String
     base = string(lpad4(Dates.year(t)), '-', lpad2(Dates.month(t)), '-', lpad2(Dates.day(t)),
                   'T', lpad2(Dates.hour(t)), ':', lpad2(Dates.minute(t)), ':', lpad2(Dates.second(t)))
     micros = mod(Dates.value(t), 1_000_000)
@@ -860,9 +913,49 @@ function _pg_datetime_string(t::Timestamp{Microsecond})::String
     return string(base, '.', lpad(micros, 6, '0'))
 end
 
+const _pg_date_string = pg_date_string
+const _pg_datetime_string = pg_datetime_string
+
 lpad2(x::Int)::String = x < 10 ? string('0', x) : string(x)
 lpad3(x::Int)::String = x < 10 ? string("00", x) : x < 100 ? string('0', x) : string(x)
 lpad4(x::Int)::String = x < 10 ? string("000", x) : x < 100 ? string("00", x) : x < 1000 ? string('0', x) : string(x)
+
+function _write_pg_quoted_string(io::IOBuffer, value::String)
+    write(io, UInt8('"'))
+    for b in codeunits(value)
+        if b == UInt8('\\') || b == UInt8('"')
+            write(io, UInt8('\\'))
+        end
+        write(io, b)
+    end
+    write(io, UInt8('"'))
+    return nothing
+end
+
+# Only strings require quoting. Bare NULL represents a missing element, whereas
+# a string containing the word NULL must survive as text.
+function _array_param(values::Vector{T})::String where {T}
+    io = IOBuffer()
+    write(io, UInt8('{'))
+    for (i, v) in enumerate(values)
+        i > 1 && write(io, UInt8(','))
+        if v === nothing || v === missing
+            write(io, "NULL")
+        elseif v isa String
+            _write_pg_quoted_string(io, v)
+        elseif v isa Bool
+            write(io, v ? "true" : "false")
+        elseif v isa Date
+            write(io, pg_date_string(v))
+        elseif v isa DateTime || v isa Timestamp{Microsecond}
+            write(io, pg_datetime_string(v))
+        else
+            write(io, Postgres._param(v))
+        end
+    end
+    write(io, UInt8('}'))
+    return String(take!(io))
+end
 
 @noinline function _param_narrowed(@nospecialize(p))::Union{String, Missing}
     p === nothing && return missing
@@ -873,14 +966,35 @@ lpad4(x::Int)::String = x < 10 ? string("000", x) : x < 100 ? string("00", x) : 
     p isa Int32 && return Postgres._param(p)
     p isa Float64 && return Postgres._param(p)
     p isa Bool && return Postgres._param(p)
-    p isa Date && return _pg_date_string(p)
-    p isa DateTime && return _pg_datetime_string(p)
-    p isa Timestamp{Microsecond} && return _pg_datetime_string(p)
+    p isa Date && return pg_date_string(p)
+    p isa DateTime && return pg_datetime_string(p)
+    p isa Timestamp{Microsecond} && return pg_datetime_string(p)
     p isa Vector{UInt8} && return Postgres._param(p)
     p isa Vector{String} && return Postgres._param(p)
+    p isa Vector{Union{String,Nothing}} && return _array_param(p)
+    p isa Vector{Union{String,Missing}} && return _array_param(p)
     p isa Vector{Int} && return Postgres._param(p)
+    p isa Vector{Union{Int,Nothing}} && return _array_param(p)
+    p isa Vector{Union{Int,Missing}} && return _array_param(p)
+    p isa Vector{Int32} && return Postgres._param(p)
+    p isa Vector{Union{Int32,Nothing}} && return _array_param(p)
+    p isa Vector{Union{Int32,Missing}} && return _array_param(p)
     p isa Vector{Float64} && return Postgres._param(p)
-    throw(ArgumentError("unsupported query parameter type: pass a String, Int, Int32, Float64, Bool, Date, DateTime, Timestamp{Microsecond}, Vector{UInt8}, or a Vector of String, Int, or Float64"))
+    p isa Vector{Union{Float64,Nothing}} && return _array_param(p)
+    p isa Vector{Union{Float64,Missing}} && return _array_param(p)
+    p isa Vector{Bool} && return _array_param(p)
+    p isa Vector{Union{Bool,Nothing}} && return _array_param(p)
+    p isa Vector{Union{Bool,Missing}} && return _array_param(p)
+    p isa Vector{Date} && return _array_param(p)
+    p isa Vector{Union{Date,Nothing}} && return _array_param(p)
+    p isa Vector{Union{Date,Missing}} && return _array_param(p)
+    p isa Vector{DateTime} && return _array_param(p)
+    p isa Vector{Union{DateTime,Nothing}} && return _array_param(p)
+    p isa Vector{Union{DateTime,Missing}} && return _array_param(p)
+    p isa Vector{Timestamp{Microsecond}} && return _array_param(p)
+    p isa Vector{Union{Timestamp{Microsecond},Nothing}} && return _array_param(p)
+    p isa Vector{Union{Timestamp{Microsecond},Missing}} && return _array_param(p)
+    throw(ArgumentError("unsupported query parameter type: pass a String, Int, Int32, Float64, Bool, Date, DateTime, Timestamp{Microsecond}, Vector{UInt8}, or a Vector (optionally nullable) of String, Int, Int32, Float64, Bool, Date, DateTime, or Timestamp{Microsecond}"))
 end
 
 @noinline function _normalize_params(@nospecialize(params))::Union{Nothing, Vector{Union{String, Missing}}}

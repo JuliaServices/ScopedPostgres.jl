@@ -90,7 +90,9 @@ jobs:
         run: |
           set -o pipefail
           julia --project=test/trim -e 'using Pkg; Pkg.instantiate()'
-          julia --project=@juliac -e 'using Pkg; Pkg.add("JuliaC")'
+          # JuliaC 0.3.14 uses PackageCompiler.jll_mapping to bundle Julia 1.14 libraries.
+          # PackageCompiler removed it in 2.4.6. Keep this pin in the build environment.
+          julia --project=@juliac -e 'using Pkg; Pkg.add([PackageSpec(name="JuliaC"), PackageSpec(name="PackageCompiler", version="2.4.5")])'
           julia --project=@juliac -e 'using JuliaC; JuliaC.main(["--output-exe", "scopedpostgrestrim", "--bundle", "build", "--project", "test/trim", "--trim=unsafe-warn", "--experimental", "test/trim/main.jl"])' 2>&1 | tee build.log
           julia test/trim/check_errors.jl build.log
       - name: Run it against PostgreSQL
