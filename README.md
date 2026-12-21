@@ -53,9 +53,15 @@ end
 ```
 
 Parameters are a tuple or a `Vector{Any}` of `String`, `Int`,
-`Int32`, `Float64`, `Bool`, `Date`, `DateTime`, bytes (`Vector{UInt8}`), `Vector`s of
-`String`, `Int`, or `Float64`, and `nothing` or `missing` for NULL. Other types throw an
+`Int32`, `Float64`, `Bool`, `Date`, `DateTime`, `Timestamp{Microsecond}`, bytes
+(`Vector{UInt8}`), `Vector`s (optionally nullable, e.g. `Vector{Union{String,Nothing}}`)
+of `String`, `Int`, `Int32`, `Float64`, `Bool`, `Date`, `DateTime`, or
+`Timestamp{Microsecond}`, and `nothing` or `missing` for NULL. Other types throw an
 `ArgumentError`.
+
+Inside a `transaction`, `savepoint(f, name = nothing)` isolates optional or
+speculative work so a PostgreSQL error rolls back only the savepoint and leaves
+the surrounding transaction usable.
 
 A task started inside `with_db_connection` or `transaction` inherits its connection;
 finish it before the block ends. `spawn_read` inside one of those blocks runs its read
