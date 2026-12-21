@@ -63,6 +63,9 @@ const stale_row_shape = _pg_error("0A000", "cached plan must not change result t
     @test SP._normalize_params(ntuple(identity, 26)) == string.(1:26)
     @test SP._normalize_params(Any["a", 1]) == ["a", "1"]
     @test SP._normalize_params(()) == Union{String,Missing}[]
+    @test SP._normalize_params(nothing) == Union{String,Missing}[]
+    # One type comes out for every input, so callers are compiled for one parameter type.
+    @test Base.return_types(SP._normalize_params, (Any,)) == [Vector{Union{String,Missing}}]
     @test_throws ArgumentError SP._normalize_params((:symbol,))
     @test SP._normalize_params(ntuple(identity, 40)) == string.(1:40)
 end
@@ -250,6 +253,18 @@ else
                 @test SP.queryall(Item, "SELECT id, name, size FROM scopedpostgres_items ORDER BY id") ==
                     [(id = "a", name = "Alpha", size = 3), (id = "b", name = "Bravo", size = nothing)]
                 @test SP.query(@NamedTuple{n::Int}, "SELECT \$1::int + 1 AS n", (41,)).n == 42
+            end
+
+            @testset "omitted and empty statement parameters" begin
+                Row = @NamedTuple{n::Int}
+                SP.with_db_connection() do
+                    @test SP.query(Row, "SELECT 1 AS n").n == 1
+                    @test SP.queryall(Row, "SELECT 1 AS n", ()) == [(n = 1,)]
+                    @test SP.query(Row, "SELECT \$1::int AS n", (2,)).n == 2
+                    @test_throws Postgres.PostgresInterfaceError SP.query(Row, "SELECT \$1::int AS n")
+                    @test SP.query(Row, "SELECT 1 AS n", nothing).n == 1
+                    @test SP.query(Row, "SELECT \$1::int AS n", (3,)).n == 3
+                end
             end
 
             @testset "transactions" begin
