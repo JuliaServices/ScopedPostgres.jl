@@ -115,13 +115,14 @@ Keywords:
   PostgreSQL timeouts in milliseconds. The default `nothing` leaves each server
   setting alone. Use `0` to disable a timeout. These apply to new sessions
   before the first statement or transaction.
-- `connect_timeout_seconds = 0` and `read_timeout_seconds = 0`: the longest time to open
-  a connection, and the longest wait for the server's next bytes during a statement. `0`
-  waits as long as the operating system does, which can be hours when the server or the
-  network is gone without a word. A connection that runs out of time is closed, and its
-  statement follows the usual rules for a lost connection. The server sends nothing
-  while a statement is still computing, so set `read_timeout_seconds` above
-  `statement_timeout_ms`.
+- `connect_timeout_seconds = 0`: whole seconds per driver connection attempt, including
+  authentication. Waiting for a pool slot and the pool's optional IPv4 lookup happen
+  before this timer starts. `0` disables the limit.
+- `read_timeout_seconds = 0`: whole seconds to wait for each new chunk of reply data
+  after sign-in. `0` disables the limit. A query can be silent until it finishes, so
+  allow time for the server to report cancellation (for example, 40 seconds for
+  `statement_timeout_ms = 30_000`). On expiry the driver closes the connection.
+  A write may have committed. The retry rules in [`query`](@ref) apply.
 - `timestamps_as_text = false`: decode TIMESTAMP and TIMESTAMPTZ columns as `String`
   instead of `DateTime`, for programs that parse them themselves.
 """
@@ -516,9 +517,9 @@ function with_db_connection(f::F; forcenew::Bool=false) where {F}
     reusable = true
     try
         result = @with DB_CONNECTION => conn f()
-        # A transaction `f` opened with raw SQL and left open would keep its locks
-        # while the connection sat idle in the pool.
-        reusable = !_in_transaction(conn)
+        # The block may have caught a timeout that closed the socket, or left a
+        # raw SQL transaction open that would hold locks while the session sits idle.
+        reusable = isopen(conn) && !_in_transaction(conn)
         return result
     catch e
         reusable = _reusable_after_error(conn, e)
