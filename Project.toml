@@ -11,7 +11,7 @@ Postgres = "8f23287e-300e-4f50-bc2b-9f1dfe95da84"
 Sockets = "6462fe0b-24de-5631-8697-dd941f90decc"
 
 [sources]
-Postgres = {rev = "86b5a1ad6ee16bc2b54fe952488fbb0c01932c4c", url = "https://github.com/JuliaDatabases/Postgres.jl.git"}
+Postgres = {rev = "8898d0e6ee94ca37564442e075274a4ed92e8a0e", url = "https://github.com/JuliaDatabases/Postgres.jl.git"}
 
 [compat]
 DBInterface = "2.5"

@@ -42,6 +42,8 @@ mutable struct DBPool
     statement_cache_maxsize::Int
     prefer_ipv4::Bool
     time_zone::Union{String,Nothing}
+    connect_timeout_seconds::Int
+    read_timeout_seconds::Int
     timeout_settings::Union{String,Nothing}
     timestamps_as_text::Bool
     condition::Threads.Condition
@@ -113,6 +115,13 @@ Keywords:
   PostgreSQL timeouts in milliseconds. The default `nothing` leaves each server
   setting alone. Use `0` to disable a timeout. These apply to new sessions
   before the first statement or transaction.
+- `connect_timeout_seconds = 0` and `read_timeout_seconds = 0`: the longest time to open
+  a connection, and the longest wait for the server's next bytes during a statement. `0`
+  waits as long as the operating system does, which can be hours when the server or the
+  network is gone without a word. A connection that runs out of time is closed, and its
+  statement follows the usual rules for a lost connection. The server sends nothing
+  while a statement is still computing, so set `read_timeout_seconds` above
+  `statement_timeout_ms`.
 - `timestamps_as_text = false`: decode TIMESTAMP and TIMESTAMPTZ columns as `String`
   instead of `DateTime`, for programs that parse them themselves.
 """
@@ -123,6 +132,7 @@ function with_db_pool(f, host::String, user::String, password::String, dbname::S
                       statement_timeout_ms::Union{Int,Nothing} = nothing,
                       lock_timeout_ms::Union{Int,Nothing} = nothing,
                       idle_in_transaction_session_timeout_ms::Union{Int,Nothing} = nothing,
+                      connect_timeout_seconds::Int = 0, read_timeout_seconds::Int = 0,
                       timestamps_as_text::Bool = false)
     # The block's queries would otherwise run on the outer pool's connection.
     isassigned(DB_CONNECTION) && throw(ArgumentError(
@@ -132,6 +142,10 @@ function with_db_pool(f, host::String, user::String, password::String, dbname::S
         throw(ArgumentError("idle_evict_seconds must be a non-negative number, got $idle_evict_seconds"))
     statement_cache_maxsize > 0 ||
         throw(ArgumentError("statement_cache_maxsize must be a positive integer, got $statement_cache_maxsize"))
+    connect_timeout_seconds >= 0 ||
+        throw(ArgumentError("connect_timeout_seconds must not be negative, got $connect_timeout_seconds"))
+    read_timeout_seconds >= 0 ||
+        throw(ArgumentError("read_timeout_seconds must not be negative, got $read_timeout_seconds"))
     time_zone === nothing || occursin(r"^[A-Za-z0-9_+\-/:.]+$", time_zone) ||
         throw(ArgumentError("time_zone must be a time zone name such as \"UTC\" or \"America/Denver\""))
     pool = _register_pool!(DBPool(
@@ -146,6 +160,8 @@ function with_db_pool(f, host::String, user::String, password::String, dbname::S
         statement_cache_maxsize,
         prefer_ipv4,
         time_zone,
+        connect_timeout_seconds,
+        read_timeout_seconds,
         _timeout_settings(statement_timeout_ms, lock_timeout_ms, idle_in_transaction_session_timeout_ms),
         timestamps_as_text,
         Threads.Condition(),
@@ -255,6 +271,8 @@ function _dial_with_sni(pool::DBPool, host::String, sslservername::String)::PgCo
         dbname=pool.dbname,
         port=pool.port,
         application_name=pool.application_name,
+        connect_timeout=pool.connect_timeout_seconds,
+        read_timeout=pool.read_timeout_seconds,
         statement_cache_maxsize=pool.statement_cache_maxsize,
     )::PgConnection
 end
@@ -268,6 +286,8 @@ function _dial_no_sni(pool::DBPool, host::String)::PgConnection
         dbname=pool.dbname,
         port=pool.port,
         application_name=pool.application_name,
+        connect_timeout=pool.connect_timeout_seconds,
+        read_timeout=pool.read_timeout_seconds,
         statement_cache_maxsize=pool.statement_cache_maxsize,
     )::PgConnection
 end

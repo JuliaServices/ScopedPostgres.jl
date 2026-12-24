@@ -1,4 +1,4 @@
-using Test, Dates, ScopedPostgres, DBInterface
+using Test, Dates, Sockets, ScopedPostgres, DBInterface
 using ScopedPostgres: Postgres
 using Durations: Timestamp
 const SP = ScopedPostgres
@@ -85,6 +85,7 @@ end
     for bad in ((; limit = 0), (; idle_evict_seconds = -1), (; statement_cache_maxsize = 0),
                 (; statement_timeout_ms = -1), (; lock_timeout_ms = -1),
                 (; idle_in_transaction_session_timeout_ms = -1),
+                (; connect_timeout_seconds = -1), (; read_timeout_seconds = -1),
                 (; time_zone = "UTC'; DROP TABLE users; --"))
         @test_throws ArgumentError SP.with_db_pool(() -> nothing, "localhost", "user", "password", "database"; bad...)
     end
@@ -215,9 +216,45 @@ end
 if isempty(get(ENV, "PGHOST", ""))
     @info "PGHOST is not set; skipping the tests that need a database"
 else
-    function with_test_pool(f; kwargs...)
-        SP.with_db_pool(f, ENV["PGHOST"], get(ENV, "PGUSER", "postgres"), get(ENV, "PGPASSWORD", ""),
-            get(ENV, "PGDATABASE", "postgres"), parse(Int, get(ENV, "PGPORT", "5432")); kwargs...)
+    database_port = parse(Int, get(ENV, "PGPORT", "5432"))
+    function with_test_pool(f; host = ENV["PGHOST"], port = database_port, kwargs...)
+        SP.with_db_pool(f, host, get(ENV, "PGUSER", "postgres"), get(ENV, "PGPASSWORD", ""),
+            get(ENV, "PGDATABASE", "postgres"), port; kwargs...)
+    end
+
+    # Run `f(port, silence!)` with a relay to the database on a local port. After
+    # `silence!()` its open connections stay open and take data, but pass nothing on.
+    function with_relay(f)
+        listener = Sockets.listen(Sockets.localhost, 0)
+        epoch = Ref(0)
+        relays = Task[]
+        accepting = @async while isopen(listener)
+            client = try
+                Sockets.accept(listener)
+            catch
+                break
+            end
+            server, opened = Sockets.connect(ENV["PGHOST"], database_port), epoch[]
+            for (from, to) in ((client, server), (server, client))
+                push!(relays, @async try
+                    while !eof(from)
+                        data = readavailable(from)
+                        opened == epoch[] && write(to, data)
+                    end
+                catch
+                finally
+                    close(from)
+                    close(to)
+                end)
+            end
+        end
+        try
+            f(Int(Sockets.getsockname(listener)[2]), () -> (epoch[] += 1))
+        finally
+            close(listener)
+            foreach(wait, relays)
+            wait(accepting)
+        end
     end
 
     @testset "against a database" begin
@@ -488,6 +525,39 @@ else
                 "2026-01-01 20:04:05-07"
             @test SP.query(@NamedTuple{name::String}, "SELECT current_setting('application_name') AS name").name ==
                 "scopedpostgres-test"
+        end
+
+        @testset "a silent connection is given up and replaced" begin
+            with_relay() do port, silence!
+                with_test_pool(; host = "127.0.0.1", port, read_timeout_seconds = 1, connect_timeout_seconds = 10) do
+                    Session = @NamedTuple{pid::Int}
+                    session() = SP.query(Session, "SELECT pg_backend_pid() AS pid"; retry_on_disconnect = true).pid
+                    before = session()
+                    # A read runs again on a new connection.
+                    silence!()
+                    started = time()
+                    @test session() != before
+                    @test 0.9 < time() - started < 10
+                    # So does a transaction whose BEGIN got no answer: its body has not run.
+                    silence!()
+                    runs = Ref(0)
+                    @test SP.transaction() do
+                        runs[] += 1
+                        SP.query(Session, "SELECT pg_backend_pid() AS pid").pid
+                    end != before
+                    @test runs[] == 1
+                    # A write may have run before the connection went silent, so its caller decides.
+                    SP.execute("SELECT 1")
+                    silence!()
+                    err = try
+                        SP.execute("SELECT 1")
+                    catch e
+                        e
+                    end
+                    @test SP.sqlstate(err) == "08006"
+                    @test SP.pool_stats() == (limit = 100, in_use = 0, in_pool = 0)
+                end
+            end
         end
 
         @testset "session timeouts precede the first transaction" begin

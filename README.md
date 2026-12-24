@@ -114,6 +114,8 @@ when its final clause is a `SELECT`. A pinned connection (`with_db_connection`,
 | `statement_timeout_ms` | `nothing` | Abort statements running longer than this many milliseconds. |
 | `lock_timeout_ms` | `nothing` | Abort statements waiting longer than this many milliseconds for a lock. |
 | `idle_in_transaction_session_timeout_ms` | `nothing` | Close sessions idle in a transaction for this many milliseconds. |
+| `connect_timeout_seconds` | `0` | Longest time to open a connection (`0`: the operating system's limit). |
+| `read_timeout_seconds` | `0` | Longest wait for the server's next bytes during a statement (`0`: no limit). |
 | `timestamps_as_text` | `false` | Decode TIMESTAMP and TIMESTAMPTZ as `String`. |
 | `persist` | `false` | Keep the pool open after `f` returns, until `drain!()`. |
 
@@ -121,6 +123,11 @@ Each timeout defaults to the server setting. Pass `0` to turn it off. The pool
 sets the requested timeouts and time zone together when opening a session,
 before the first transaction. A session keeps its settings between checkouts.
 Use `SET LOCAL` for changes that should last only for one transaction.
+
+The `_ms` timeouts run on the server, so they cannot help when the server or the network
+is gone without a word. Set `read_timeout_seconds` for that, above `statement_timeout_ms`:
+the server sends nothing while a statement is still computing. A connection that runs out
+of time is closed, and its statement follows the usual rules for a lost connection.
 
 ## Trimming
 
