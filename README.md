@@ -10,12 +10,12 @@ it, and give it back. No connection object is passed around.
 - Typed rows: ask for a `NamedTuple` (or any struct Postgres.jl can decode into).
 - Transactions on one connection, nested ones joining the outer one, and repeatable-read
   snapshots for reads that must agree with each other.
-- Safe retries: a statement PostgreSQL never ran (it failed while being prepared, or the
-  server said the session had lost it) is retried once on a fresh connection. A
-  statement starting with `SELECT` is also retried when the connection dies while it
-  runs; a write is not, since it may already have committed. A `SELECT` with a side
-  effect (`nextval`, a function that writes) counts as a read, so run it inside
-  `transaction`, where nothing is retried.
+- A new `SELECT` and every statement in a transaction prepare and run in one round
+  trip. Other statements prepare separately on first use so the pool can replace
+  a dead connection before sending the write. Repeated statements take one trip.
+- The pool retries a statement once on a fresh connection when preparation loses
+  the connection or the server rejects a stale prepared statement. Retrying after
+  a lost reply is opt-in.
 - Concurrent reads (`spawn_read`) that overlap their round trips without taking every
   connection.
 - A statement counter, for tests that pin how many queries a request makes.
@@ -61,18 +61,35 @@ A task started inside `with_db_connection` or `transaction` inherits its connect
 finish it before the block ends. `spawn_read` inside one of those blocks runs its read
 before returning for this reason.
 
+## Retries
+
+If the connection drops after PostgreSQL commits, the client may never see the
+reply. By default the pool returns the error. For a `SELECT` you know is safe to
+repeat, pass `retry_on_disconnect = true` to `query`, `queryall`, `execute`, or
+`spawn_queryall` to allow one retry on a fresh connection.
+
+```julia
+ScopedPostgres.query(Item, "SELECT id, name, size FROM items WHERE id = \$1", ("a",);
+    retry_on_disconnect = true)
+```
+
+Only statements starting with `SELECT` (ignoring case and leading whitespace)
+qualify. Leave this option off for calls such as `nextval`, `pg_advisory_lock`,
+or a function that writes. A statement starting with `WITH` can write, even
+when its final clause is a `SELECT`. A pinned connection (`with_db_connection`,
+`transaction`, or `read_snapshot`) never retries a statement.
+
 ## Limits
 
 - One connection runs one statement at a time. Tasks that share a connection (started
   inside `with_db_connection` or `transaction`) must not run statements or transactions
   at the same moment. Use `spawn_read` for reads that overlap.
-- A write is retried only on the driver's or server's word that it never ran: it failed
-  while being prepared, or PostgreSQL rejected it as a statement the session no longer has
-  (SQLSTATE 26000) or one whose row shape changed (0A000). A stored procedure that raises
-  one of those itself, after changing data, would run twice.
-- A connection the server closed while it sat idle is found when it is next used. If its
-  statement was already prepared on that connection, a write fails with the server's
-  error instead of being retried.
+- The server can close an idle connection without the pool knowing. If a statement
+  needs no separate prepare, the first sign may be a lost reply. The retry rules
+  above apply even if the session was already dead.
+- On a first run that combines preparation and execution, PostgreSQL checks the
+  parameter count. A mismatch aborts the transaction. Let the error propagate
+  out of the block so the driver rolls it back.
 - A session setting changed with `SET` stays on the connection for whoever uses it next.
   Use `SET LOCAL` inside `transaction` instead.
 - A `DateTime` parameter is read in the session's time zone (`time_zone`, UTC by

@@ -5,7 +5,8 @@ Run [Postgres.jl](https://github.com/JuliaDatabases/Postgres.jl) queries on pool
 connections that a scope carries: [`with_db_pool`](@ref) sets the pool for a block of
 code, and [`query`](@ref), [`queryall`](@ref), [`execute`](@ref), [`transaction`](@ref),
 and [`read_snapshot`](@ref) inside it check a connection out, use it, and give it back.
-Queries that fail before they could have run are retried once on a fresh connection.
+A stale session or a connection lost during preparation can be retried once on a
+fresh connection. Retrying a `SELECT` after a lost reply requires `retry_on_disconnect = true`.
 The code is written to compile with `juliac --trim=safe`.
 """
 module ScopedPostgres
@@ -14,9 +15,8 @@ using Dates, Postgres, DBInterface, Sockets
 using Durations: Timestamp
 using Base.ScopedValues: ScopedValue, @with
 
-# The concrete connection and statement types, so pool code stays statically typed.
+# The concrete connection type, so pool code stays statically typed.
 const PgConnection = Postgres.Connection{Postgres.Statement{Postgres.PostgresStyle}, Postgres.PostgresStyle}
-const PgStatement = Postgres.Statement{Postgres.PostgresStyle}
 
 """
 The SQLSTATE code of a PostgreSQL error, such as `\"23505\"`, or `nothing` for other errors.
@@ -617,12 +617,17 @@ inherits the transaction's connection: finish it before the block ends.
 """
 function transaction(f::F; mock::Bool=false) where {F}
     (IN_TRANSACTION[] || mock) && return f()
+    return _run_transaction(f, "")
+end
+
+# Run `f()` in a new transaction that begins with `mode`, such as `"READ ONLY"`.
+function _run_transaction(f::F, mode::String) where {F}
     for attempt in 1:2
         begun = Ref(false)
         try
             return @with IN_TRANSACTION => true begin
                 with_db_connection(; forcenew = attempt == 2) do
-                    DBInterface.transaction(_get_db_connection()) do
+                    DBInterface.transaction(_get_db_connection(); mode) do
                         begun[] = true
                         return f()
                     end
@@ -650,12 +655,9 @@ a write between them could otherwise leave half old and half new. Inside a
 [`transaction`](@ref), `f()` joins that transaction at its isolation level instead,
 because PostgreSQL sets the level before a transaction's first statement.
 """
-function read_snapshot(f; mock::Bool=false)
+function read_snapshot(f::F; mock::Bool=false) where {F}
     (IN_TRANSACTION[] || mock) && return f()
-    return transaction() do
-        execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-        return f()
-    end
+    return _run_transaction(f, "ISOLATION LEVEL REPEATABLE READ READ ONLY")
 end
 
 "A read started by [`spawn_read`](@ref); `fetch` returns its `T` result."
@@ -711,8 +713,8 @@ function spawn_read(f::F, ::Type{T}) where {F,T}
 end
 
 "[`queryall`](@ref) as a [`spawn_read`](@ref): `fetch` returns the `Vector{T}`."
-spawn_queryall(::Type{T}, sql::String, params) where {T} =
-    spawn_read(() -> queryall(T, sql, params), Vector{T})
+spawn_queryall(::Type{T}, sql::String, params; retry_on_disconnect::Bool=false) where {T} =
+    spawn_read(() -> queryall(T, sql, params; retry_on_disconnect), Vector{T})
 
 function Base.fetch(read::SpawnedRead{T}) where {T}
     wait(read.task; throw = false)
@@ -722,22 +724,6 @@ function Base.fetch(read::SpawnedRead{T}) where {T}
 end
 
 # ── Retry policy ─────────────────────────────────────────────────────────────
-# Servers and connection poolers can silently kill idle connections; the death
-# surfaces on the NEXT use as a TLS read failure / reset / EOF. Checkout catches
-# closed sockets, but a socket can look open and still be dead server-side, so
-# query/queryall/execute retry ONCE on a fresh connection — with idempotency
-# discipline:
-#   • a failure at PREPARE time (wrapped in StatementNotRun) provably ran
-#     nothing — safe to retry any statement, and this is where an idle-killed
-#     connection actually fails (first bytes on the dead socket);
-#   • stale-session errors (pooler dropped prepared statements / bind
-#     mismatches) mean the statement never executed — also safe;
-#   • a connection death DURING execute is ambiguous for writes (the server
-#     may have committed before the link died), so only plain SELECTs retry —
-#     writes fail loudly;
-#   • inside a transaction the connection is pinned: never retry, let the
-#     transaction fail.
-
 "Marker: the failure happened before the statement could possibly run."
 struct StatementNotRun <: Exception
     cause::Exception
@@ -795,43 +781,34 @@ constructor, can carry the same words after a write ran.
 @noinline function _is_stale_session_error(@nospecialize(e))::Bool
     e isa Postgres.API.Error || return false
     message = e.message
-    # 0A000: a migration changed a cached statement's row shape.
-    # 26000: the session no longer has the prepared statement.
-    return (e.code == "0A000" && occursin("cached plan must not change result type", message)) ||
-           e.code == "26000" ||
-           occursin("unexpected message type: E", message) ||
-           occursin("bind message supplies", message) ||
-           occursin("prepared statement does not exist", message)
+    # An error inside a function can use the same SQLSTATE or text after
+    # side effects. Only accept top-level statement or bind rejections.
+    e.where === nothing || return false
+    return e.code == "26000" ||
+           (e.code == "0A000" && occursin("cached plan must not change result type", message)) ||
+           (e.code == "08P01" && startswith(message, "bind message supplies "))
 end
 
-# Row decoding failed while consuming results — the statement already ran on
-# the server, so this is NOT proof of a never-executed statement. Retrying a
-# write here would double-execute it; only reads may retry.
+# Discard a session after a decoding failure. The server already ran the
+# statement, so decoding failures never justify another execution.
 @noinline function _is_result_decode_error(@nospecialize(e))::Bool
     e isa TypeError && e.expected === String && e.got === nothing && return true
     return occursin("in typeassert, expected String, got a value of type Nothing",
                     _error_message(e))
 end
 
-_is_select(sql::AbstractString) = startswith(uppercase(lstrip(sql)), "SELECT")
+_is_select(sql::AbstractString) = occursin(r"^\s*SELECT\b"i, sql)
 
-function _should_retry(@nospecialize(e), sql::AbstractString)
-    # a pinned connection means we're inside a transaction (or an explicit
-    # with_db_connection block): a retry would re-run on the same dead socket
-    # and re-execute part of a broken transaction — fail loudly instead
+function _should_retry(@nospecialize(e), sql::AbstractString, retry_on_disconnect::Bool=false)
+    # A caller holding the connection would get the same session back.
     isassigned(DB_CONNECTION) && return false
     if e isa StatementNotRun
         return _is_connection_error(e.cause) || _is_stale_session_error(e.cause)
     end
     _is_stale_session_error(e) && return true
-    _is_result_decode_error(e) && return _is_select(sql)
-    # Execute-phase connection deaths (EOF/reset/timeout) are ambiguous for
-    # writes — the server may have committed before the link died, and a
-    # blind retry double-executes (observed as off-by-one capacity counts
-    # under parallel load). Only reads retry; writes fail loudly. The idle
-    # eviction above keeps reaped connections out of circulation, so this
-    # path is rare.
-    return _is_connection_error(e) && _is_select(sql)
+    # A lost reply says nothing about whether execution committed. Even a
+    # SELECT can call a function that writes or advances a sequence.
+    return retry_on_disconnect && _is_select(sql) && _is_connection_error(e)
 end
 
 # ── trim-safe query-parameter normalization ─────────────────────────────────
@@ -964,88 +941,73 @@ function _execute_once(::Type{T}, sql::String, params::Vector{Union{String, Miss
     end
 end
 
-function _query_once(::Type{T}, sql::String, params::Vector{Union{String, Missing}};
-                     forcenew::Bool=false) where {T}
+function _execute(::Type{T}, sql::String, @nospecialize(params), retry_on_disconnect::Bool) where {T}
+    values = _normalize_params(params)
+    try
+        return _execute_once(T, sql, values)
+    catch e
+        _should_retry(e, sql, retry_on_disconnect) || rethrow()
+        return _execute_once(T, sql, values; forcenew=true)
+    end
+end
+
+"""
+    query(T, sql, params = nothing; retry_on_disconnect = false) -> Union{T, Nothing}
+
+Run `sql` with `params` (a tuple or a `Vector{Any}`) and decode its
+row as a `T`, or return `nothing` when there are no rows. More than one row throws an
+`ArgumentError`; use [`queryall`](@ref) for those. `\$1`, `\$2`, ... in `sql`
+are the parameters. `nothing` and `missing` parameters are SQL NULL.
+
+Set `retry_on_disconnect = true` only for a `SELECT` that is safe to run twice.
+If the connection dies during execution, the pool can then retry it once on a
+fresh connection. Calls inside [`with_db_connection`](@ref) or [`transaction`](@ref)
+never retry.
+"""
+function query(::Type{T}, sql::String, @nospecialize(params=nothing); retry_on_disconnect::Bool=false) where {T}
+    T === Any && throw(ArgumentError("query needs a row type; use execute when you don't need the rows"))
+    rows = _execute(Vector{T}, sql, params, retry_on_disconnect)
     # Count decoded rows, since a row constructor can itself throw a "no rows" error.
-    rows = _execute_once(Vector{T}, sql, params; forcenew)
     length(rows) > 1 && throw(ArgumentError(
         "query returned $(length(rows)) rows; use queryall for more than one"))
     return isempty(rows) ? nothing : rows[1]
 end
 
 """
-    query(T, sql, params = nothing) -> Union{T, Nothing}
+    queryall(T, sql, params = nothing; retry_on_disconnect = false) -> Vector{T}
 
-Run `sql` with `params` (a tuple or a `Vector{Any}`) and decode its
-row as a `T`, or return `nothing` when there are no rows. More than one row throws an
-`ArgumentError`; use [`queryall`](@ref) for those. `\$1`, `\$2`, ... in `sql`
-are the parameters. `nothing` and `missing` parameters are SQL NULL.
+Run `sql` with the same parameters and retry policy as [`query`](@ref) and decode every row as a `T`.
 """
-function query(::Type{T}, sql::String, @nospecialize(params=nothing)) where {T}
-    T === Any && throw(ArgumentError("query needs a row type; use execute when you don't need the rows"))
-    params = _normalize_params(params)
-    try
-        return _query_once(T, sql, params)
-    catch e
-        _should_retry(e, sql) || rethrow()
-        return _query_once(T, sql, params; forcenew=true)
-    end
+function queryall(::Type{T}, sql::String, @nospecialize(params=nothing); retry_on_disconnect::Bool=false) where {T}
+    return _execute(Vector{T}, sql, params, retry_on_disconnect)
 end
 
-"""
-    queryall(T, sql, params = nothing) -> Vector{T}
-
-Run `sql` with `params`, like [`query`](@ref), and decode every row as a `T`.
-"""
-function queryall(::Type{T}, sql::String, @nospecialize(params=nothing)) where {T}
-    params = _normalize_params(params)
+# Prepare `sql` on `conn` in a round trip of its own, so that a failure proves the
+# statement did not run and the retry policy may run any statement again.
+@noinline function _prepare_first(conn::PgConnection, sql::String)
     try
-        return _execute_once(Vector{T}, sql, params)
+        DBInterface.prepare(conn, sql)
     catch e
-        _should_retry(e, sql) || rethrow()
-        return _execute_once(Vector{T}, sql, params; forcenew=true)
-    end
-end
-
-# Look up or prepare the statement for `sql` on `conn`. Kept out of line: it is the
-# same for every result type `execute_prepared` is compiled for.
-@noinline function _prepare(conn::PgConnection, sql::String)
-    return try
-        # assert the concrete statement type: prepare's return otherwise widens
-        # under --trim, making the caller's execute call dynamic
-        DBInterface.prepare(conn, sql)::PgStatement
-    catch e
-        # nothing has executed yet — mark it so the retry policy knows
-        # this failure is safe to retry for ANY statement
         e isa Exception ? throw(StatementNotRun(e)) : rethrow()
     end
+    return
 end
 
-# prepare + execute + close! is THREE network round trips per query; over a
-# WAN link to a hosted database that dominates every request. The driver's
-# DBInterface.prepare is itself a per-connection statement cache
-# (conn.statements: repeat calls are a dict hit, LRU-bounded by
-# statement_cache_maxsize, re-prepared transparently after a reconnect), so
-# the steady state is ONE round trip per query. Statements are session-scoped
-# server-side and die with the connection, as does the driver's cache.
+# A new SELECT and any statement inside a transaction can prepare and run
+# in one round trip. For other statements, a separate prepare on a cache
+# miss lets us safely replace a dead idle connection before sending Execute.
 function execute_prepared(conn::PgConnection, sql::String, params, ::Type{T}) where {T}
-    stmt = _prepare(conn, sql)
-    return DBInterface.execute(stmt, params, T)
+    IN_TRANSACTION[] || _is_select(sql) || _prepare_first(conn, sql)
+    return DBInterface.execute(conn, sql, params, T; prepare = true)
 end
 
 """
-    execute(sql, params = nothing)
+    execute(sql, params = nothing; retry_on_disconnect = false)
 
-Run `sql` with `params`, like [`query`](@ref), for statements whose rows you do not need.
+Run `sql` with the same parameters and retry policy as [`query`](@ref) when you do not need the rows.
 """
-function execute(sql::String, @nospecialize(params=nothing))
-    params = _normalize_params(params)
-    try
-        return _execute_once(Any, sql, params)
-    catch e
-        _should_retry(e, sql) || rethrow()
-        return _execute_once(Any, sql, params; forcenew=true)
-    end
+function execute(sql::String, @nospecialize(params=nothing); retry_on_disconnect::Bool=false)
+    return _execute(Any, sql, params, retry_on_disconnect)
 end
 
 end # module ScopedPostgres
