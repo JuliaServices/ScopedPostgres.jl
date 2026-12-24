@@ -14,9 +14,8 @@ using Dates, Postgres, DBInterface, Sockets
 using Durations: Timestamp
 using Base.ScopedValues: ScopedValue, @with
 
-# The concrete connection and statement types, so pool code stays statically typed.
+# The concrete connection type, so pool code stays statically typed.
 const PgConnection = Postgres.Connection{Postgres.Statement{Postgres.PostgresStyle}, Postgres.PostgresStyle}
-const PgStatement = Postgres.Statement{Postgres.PostgresStyle}
 
 """
 The SQLSTATE code of a PostgreSQL error, such as `\"23505\"`, or `nothing` for other errors.
@@ -617,12 +616,17 @@ inherits the transaction's connection: finish it before the block ends.
 """
 function transaction(f::F; mock::Bool=false) where {F}
     (IN_TRANSACTION[] || mock) && return f()
+    return _run_transaction(f, "")
+end
+
+# Run `f()` in a new transaction that begins with `mode`, such as `"READ ONLY"`.
+function _run_transaction(f::F, mode::String) where {F}
     for attempt in 1:2
         begun = Ref(false)
         try
             return @with IN_TRANSACTION => true begin
                 with_db_connection(; forcenew = attempt == 2) do
-                    DBInterface.transaction(_get_db_connection()) do
+                    DBInterface.transaction(_get_db_connection(); mode) do
                         begun[] = true
                         return f()
                     end
@@ -650,12 +654,9 @@ a write between them could otherwise leave half old and half new. Inside a
 [`transaction`](@ref), `f()` joins that transaction at its isolation level instead,
 because PostgreSQL sets the level before a transaction's first statement.
 """
-function read_snapshot(f; mock::Bool=false)
+function read_snapshot(f::F; mock::Bool=false) where {F}
     (IN_TRANSACTION[] || mock) && return f()
-    return transaction() do
-        execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-        return f()
-    end
+    return _run_transaction(f, "ISOLATION LEVEL REPEATABLE READ READ ONLY")
 end
 
 "A read started by [`spawn_read`](@ref); `fetch` returns its `T` result."
@@ -813,7 +814,7 @@ end
                     _error_message(e))
 end
 
-_is_select(sql::AbstractString) = startswith(uppercase(lstrip(sql)), "SELECT")
+_is_select(sql::AbstractString) = occursin(r"^\s*SELECT\b"i, sql)
 
 function _should_retry(@nospecialize(e), sql::AbstractString)
     # a pinned connection means we're inside a transaction (or an explicit
@@ -1007,30 +1008,27 @@ function queryall(::Type{T}, sql::String, @nospecialize(params=nothing)) where {
     end
 end
 
-# Look up or prepare the statement for `sql` on `conn`. Kept out of line: it is the
-# same for every result type `execute_prepared` is compiled for.
-@noinline function _prepare(conn::PgConnection, sql::String)
-    return try
-        # assert the concrete statement type: prepare's return otherwise widens
-        # under --trim, making the caller's execute call dynamic
-        DBInterface.prepare(conn, sql)::PgStatement
+# Prepare `sql` on `conn` in a round trip of its own, so that a failure proves the
+# statement did not run and the retry policy may run any statement again.
+@noinline function _prepare_first(conn::PgConnection, sql::String)
+    try
+        DBInterface.prepare(conn, sql)
     catch e
-        # nothing has executed yet — mark it so the retry policy knows
-        # this failure is safe to retry for ANY statement
         e isa Exception ? throw(StatementNotRun(e)) : rethrow()
     end
+    return
 end
 
-# prepare + execute + close! is THREE network round trips per query; over a
-# WAN link to a hosted database that dominates every request. The driver's
-# DBInterface.prepare is itself a per-connection statement cache
-# (conn.statements: repeat calls are a dict hit, LRU-bounded by
-# statement_cache_maxsize, re-prepared transparently after a reconnect), so
-# the steady state is ONE round trip per query. Statements are session-scoped
+# Run `sql` as one of the connection's cached prepared statements. Over a WAN link
+# to a hosted database, round trips dominate every request. A repeated statement
+# takes one. The driver also prepares and runs a new one in one, except for a write
+# outside a transaction: when the connection turns out to have died while idle, the
+# separate prepare shows that the write did not happen. Reads are safe to run again,
+# and nothing inside a transaction is ever retried. Statements are session-scoped
 # server-side and die with the connection, as does the driver's cache.
 function execute_prepared(conn::PgConnection, sql::String, params, ::Type{T}) where {T}
-    stmt = _prepare(conn, sql)
-    return DBInterface.execute(stmt, params, T)
+    IN_TRANSACTION[] || _is_select(sql) || _prepare_first(conn, sql)
+    return DBInterface.execute(conn, sql, params, T; prepare = true)
 end
 
 """

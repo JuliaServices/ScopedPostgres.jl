@@ -341,10 +341,53 @@ else
                 @test SP.query(@NamedTuple{n::Int}, "SELECT 7 AS n").n == 7
             end
 
+            @testset "an idle connection that died is replaced" begin
+                # End the session the pool lends out next, as a server restart does.
+                function end_idle_session()
+                    pid = SP.query(@NamedTuple{pid::Int}, "SELECT pg_backend_pid() AS pid").pid
+                    with_test_pool(() -> SP.execute("SELECT pg_terminate_backend($pid)"))
+                    sleep(0.5)
+                end
+                named(name) = SP.query(@NamedTuple{n::Int},
+                    "SELECT count(*)::int AS n FROM scopedpostgres_items WHERE name = \$1", (name,)).n
+                end_idle_session()
+                @test SP.query(Item, "SELECT id, name, size FROM scopedpostgres_items WHERE name = 'Alpha'").id == "a"
+                # A write that this session has never run is retried, and lands once.
+                end_idle_session()
+                SP.execute("INSERT INTO scopedpostgres_items (id, name) VALUES (md5(random()::text), 'Delta')")
+                @test named("Delta") == 1
+                end_idle_session()
+                SP.transaction() do
+                    SP.execute("INSERT INTO scopedpostgres_items (id, name) VALUES (md5(random()::text), 'Echo')")
+                end
+                @test named("Echo") == 1
+            end
+
+            @testset "a session keeps the statements it runs" begin
+                SP.with_db_connection(; forcenew = true) do
+                    # Straight to the driver, so that looking adds no statement.
+                    kept() = sort!([row.statement for row in DBInterface.execute(SP.current_connection(),
+                        "SELECT statement FROM pg_prepared_statements")])
+                    read, write = "SELECT 21 AS n", "UPDATE scopedpostgres_items SET size = size"
+                    foreach(_ -> SP.query(@NamedTuple{n::Int}, read), 1:2)
+                    foreach(_ -> SP.execute(write), 1:2)
+                    @test kept() == [read, write]
+                    SP.transaction() do
+                        SP.execute(write)
+                        SP.query(@NamedTuple{n::Int}, "SELECT 22 AS n")
+                    end
+                    @test kept() == [read, "SELECT 22 AS n", write]
+                end
+            end
+
             @testset "snapshots and one session" begin
-                @test SP.read_snapshot() do
-                    SP.query(@NamedTuple{level::String}, "SELECT current_setting('transaction_isolation') AS level").level
-                end == "repeatable read"
+                mode() = SP.query(@NamedTuple{isolation::String, read_only::String}, """
+                    SELECT current_setting('transaction_isolation') AS isolation,
+                        current_setting('transaction_read_only') AS read_only""")
+                @test SP.read_snapshot(mode) == (isolation = "repeatable read", read_only = "on")
+                @test SP.transaction(mode) == (isolation = "read committed", read_only = "off")
+                # Inside a transaction it runs in that one.
+                @test SP.transaction(() -> SP.read_snapshot(mode)) == (isolation = "read committed", read_only = "off")
                 pids = SP.with_db_connection() do
                     [SP.query(@NamedTuple{pid::Int}, "SELECT pg_backend_pid() AS pid").pid for _ in 1:3]
                 end
