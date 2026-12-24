@@ -18,6 +18,10 @@ struct EmptyInsideRow
     id::String
     EmptyInsideRow(id::String) = (only(String[]); new(id))
 end
+struct LostRow
+    n::Int
+    LostRow(n::Int) = throw(EOFError())
+end
 
 # The driver reports a backend killed mid-query as the server's ErrorResponse.
 _pg_error(code, message) = Postgres.API.Error("FATAL", code, message, (nothing for _ = 1:14)...)
@@ -108,6 +112,8 @@ end
     @testset "statement verbs" begin
         @test SP._is_select("SELECT * FROM users")
         @test SP._is_select("\n  select 1")
+        @test SP._is_select("\tSeLeCt(1)")
+        @test !SP._is_select("selected")
         @test !SP._is_select("INSERT INTO users VALUES (1) RETURNING *")
         @test !SP._is_select("UPDATE users SET x = 1")
         @test !SP._is_select("WITH x AS (SELECT 1) UPDATE users SET y = 1")
@@ -118,8 +124,13 @@ end
         @test SP._should_retry(SP.StatementNotRun(conn_reset), "INSERT INTO t VALUES (1)")
         @test SP._should_retry(SP.StatementNotRun(conn_timeout), "SELECT 1")
         @test !SP._should_retry(SP.StatementNotRun(auth_failed), "SELECT 1")
-        # Died while running: only reads retry.
-        @test SP._should_retry(conn_reset, "SELECT * FROM users WHERE id = \$1")
+        # The caller must know this particular SELECT is safe to repeat.
+        @test !SP._should_retry(conn_reset, "SELECT * FROM users WHERE id = \$1")
+        @test SP._should_retry(conn_reset, "SELECT * FROM users WHERE id = \$1", true)
+        @test !SP._should_retry(EOFError(), "SELECT nextval('ids')")
+        @test !SP._should_retry(EOFError(), "SELECT pg_advisory_lock(42)")
+        @test !SP._should_retry(EOFError(), "WITH x AS (SELECT 1) INSERT INTO t SELECT * FROM x", true)
+        @test !SP._should_retry(conn_reset, "INSERT INTO payments VALUES (\$1)", true)
         @test !SP._should_retry(conn_reset, "INSERT INTO payments VALUES (\$1)")
         @test !SP._should_retry(EOFError(), "UPDATE registrations SET status = 'confirmed'")
         @test !SP._should_retry(conn_timeout, "UPDATE registrations SET status = 'confirmed'")
@@ -129,14 +140,15 @@ end
         @test SP._should_retry(_pg_error("26000", "prepared statement \"s3\" does not exist"), "INSERT INTO t VALUES (1)")
         @test SP._should_retry(stale_row_shape, "UPDATE events SET name = 'new'")
         @test !SP._should_retry(_pg_error("0A000", "feature not supported"), "SELECT 1")
-        @test SP._should_retry(backend_killed, "SELECT * FROM users")
+        @test SP._should_retry(backend_killed, "SELECT * FROM users", true)
         @test !SP._should_retry(backend_killed, "UPDATE users SET x = 1")
         decode_failure = TypeError(:typeassert, "", String, nothing)
-        @test SP._should_retry(decode_failure, "SELECT * FROM users")
+        @test !SP._should_retry(decode_failure, "SELECT * FROM users", true)
         @test !SP._should_retry(decode_failure, "INSERT INTO t VALUES (1) RETURNING *")
         # Only the driver's own errors say a write never ran, not a message from other code.
         @test !SP._should_retry(ArgumentError("prepared statement does not exist"), "INSERT INTO t VALUES (1)")
         @test !SP._should_retry(ErrorException("bind message supplies 1 parameters"), "INSERT INTO t VALUES (1)")
+        @test !SP._should_retry(_pg_error("P0001", "prepared statement does not exist"), "INSERT INTO t VALUES (1)")
         # Real query errors never retry.
         @test !SP._should_retry(ErrorException("duplicate key value"), "SELECT 1")
         @test !SP._should_retry(auth_failed, "SELECT 1")
@@ -237,6 +249,13 @@ else
                     @test SP.query(Row, "SELECT 1 AS n", nothing).n == 1
                     @test SP.query(Row, "SELECT \$1::int AS n", (3,)).n == 3
                 end
+                # On a cache miss PostgreSQL checks the count. The transaction
+                # must roll back and the same session must accept a valid bind.
+                SP.with_db_connection(; forcenew = true) do
+                    sql = "SELECT \$1::int AS n"
+                    @test_throws Postgres.PostgresInterfaceError SP.transaction(() -> SP.query(Row, sql))
+                    @test SP.query(Row, sql, (4,)).n == 4
+                end
             end
 
             @testset "transactions" begin
@@ -306,6 +325,35 @@ else
                     "SELECT count(*)::int AS n FROM scopedpostgres_items WHERE name = 'Romeo'").n == 1
             end
 
+            @testset "a SELECT can have effects before a lost reply" begin
+                SP.execute("CREATE SEQUENCE scopedpostgres_seq")
+                try
+                    # The row constructor throws EOF after nextval has run.
+                    sql = "SELECT nextval('scopedpostgres_seq') AS n"
+                    @test_throws EOFError SP.query(LostRow, sql)
+                    @test SP.query(@NamedTuple{n::Int}, "SELECT last_value AS n FROM scopedpostgres_seq").n == 1
+                    # A pinned connection never retries, even with explicit opt-in.
+                    SP.with_db_connection() do
+                        @test_throws EOFError SP.queryall(LostRow, sql; retry_on_disconnect = true)
+                    end
+                    @test SP.query(@NamedTuple{n::Int}, "SELECT last_value AS n FROM scopedpostgres_seq").n == 2
+                    # An error raised by the statement itself is not a failed Bind.
+                    err = try
+                        SP.execute(raw"""
+                            DO $$ BEGIN
+                                PERFORM nextval('scopedpostgres_seq');
+                                RAISE EXCEPTION 'prepared statement does not exist' USING ERRCODE = '26000';
+                            END $$""")
+                    catch e
+                        e
+                    end
+                    @test SP.sqlstate(err) == "26000"
+                    @test SP.query(@NamedTuple{n::Int}, "SELECT last_value AS n FROM scopedpostgres_seq").n == 3
+                finally
+                    SP.execute("DROP SEQUENCE scopedpostgres_seq")
+                end
+            end
+
             @testset "a connection left inside a transaction is not lent out again" begin
                 stray_pid = SP.with_db_connection() do
                     DBInterface.execute(SP.current_connection(), "BEGIN")
@@ -345,13 +393,16 @@ else
                 # End the session the pool lends out next, as a server restart does.
                 function end_idle_session()
                     pid = SP.query(@NamedTuple{pid::Int}, "SELECT pg_backend_pid() AS pid").pid
-                    with_test_pool(() -> SP.execute("SELECT pg_terminate_backend($pid)"))
-                    sleep(0.5)
+                    with_test_pool() do
+                        @test SP.query(@NamedTuple{stopped::Bool},
+                            "SELECT pg_terminate_backend(\$1, 5000) AS stopped", (pid,)).stopped
+                    end
                 end
                 named(name) = SP.query(@NamedTuple{n::Int},
                     "SELECT count(*)::int AS n FROM scopedpostgres_items WHERE name = \$1", (name,)).n
                 end_idle_session()
-                @test SP.query(Item, "SELECT id, name, size FROM scopedpostgres_items WHERE name = 'Alpha'").id == "a"
+                @test SP.query(Item, "SELECT id, name, size FROM scopedpostgres_items WHERE name = 'Alpha'";
+                    retry_on_disconnect = true).id == "a"
                 # A write that this session has never run is retried, and lands once.
                 end_idle_session()
                 SP.execute("INSERT INTO scopedpostgres_items (id, name) VALUES (md5(random()::text), 'Delta')")
@@ -361,6 +412,18 @@ else
                     SP.execute("INSERT INTO scopedpostgres_items (id, name) VALUES (md5(random()::text), 'Echo')")
                 end
                 @test named("Echo") == 1
+            end
+
+            @testset "connection errors after BEGIN never replay the body" begin
+                for run in (SP.transaction, SP.read_snapshot)
+                    calls = Ref(0)
+                    @test_throws EOFError run() do
+                        calls[] += 1
+                        throw(EOFError())
+                    end
+                    @test calls[] == 1
+                    @test !SP.in_transaction()
+                end
             end
 
             @testset "a session keeps the statements it runs" begin
@@ -384,10 +447,16 @@ else
                 mode() = SP.query(@NamedTuple{isolation::String, read_only::String}, """
                     SELECT current_setting('transaction_isolation') AS isolation,
                         current_setting('transaction_read_only') AS read_only""")
-                @test SP.read_snapshot(mode) == (isolation = "repeatable read", read_only = "on")
-                @test SP.transaction(mode) == (isolation = "read committed", read_only = "off")
-                # Inside a transaction it runs in that one.
-                @test SP.transaction(() -> SP.read_snapshot(mode)) == (isolation = "read committed", read_only = "off")
+                SP.with_query_counter() do
+                    @test SP.read_snapshot(mode) == (isolation = "repeatable read", read_only = "on")
+                    @test SP.query_count() == 1
+                end
+                # The server's default isolation level is configurable.
+                defaults = mode()
+                SP.transaction() do
+                    @test mode() == defaults
+                    @test SP.read_snapshot(mode) == defaults
+                end
                 pids = SP.with_db_connection() do
                     [SP.query(@NamedTuple{pid::Int}, "SELECT pg_backend_pid() AS pid").pid for _ in 1:3]
                 end

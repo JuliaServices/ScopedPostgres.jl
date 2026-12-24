@@ -34,7 +34,8 @@ function run_checks()::Bool
             "SELECT current_setting('transaction_isolation') AS level").level
     end
     ok &= check("read_snapshot", level == "repeatable read")
-    spawned = ScopedPostgres.spawn_queryall(Item, "SELECT id, name, size FROM trim_items", nothing)
+    spawned = ScopedPostgres.spawn_queryall(Item, "SELECT id, name, size FROM trim_items", nothing;
+        retry_on_disconnect = true)
     ok &= check("spawn_queryall", length(fetch(spawned)) == 2)
     code = try
         ScopedPostgres.execute("INSERT INTO trim_items VALUES ('a', 'Again', NULL)")
