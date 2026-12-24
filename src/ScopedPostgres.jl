@@ -18,6 +18,10 @@ using Base.ScopedValues: ScopedValue, @with
 # The concrete connection type, so pool code stays statically typed.
 const PgConnection = Postgres.Connection{Postgres.Statement{Postgres.PostgresStyle}, Postgres.PostgresStyle}
 
+# A downstream manifest can retain a Postgres 2.9 source revision without
+# read_timeout. Choose the keyword set once so each dial stays statically typed.
+const _HAS_READ_TIMEOUT = hasfield(Postgres.ConnectionParams, :read_timeout)
+
 """
 The SQLSTATE code of a PostgreSQL error, such as `\"23505\"`, or `nothing` for other errors.
 Looks through a [`StatementNotRun`](@ref) to the error it wraps.
@@ -42,6 +46,8 @@ mutable struct DBPool
     statement_cache_maxsize::Int
     prefer_ipv4::Bool
     time_zone::Union{String,Nothing}
+    connect_timeout_seconds::Int
+    read_timeout_seconds::Int
     timeout_settings::Union{String,Nothing}
     timestamps_as_text::Bool
     condition::Threads.Condition
@@ -113,6 +119,14 @@ Keywords:
   PostgreSQL timeouts in milliseconds. The default `nothing` leaves each server
   setting alone. Use `0` to disable a timeout. These apply to new sessions
   before the first statement or transaction.
+- `connect_timeout_seconds = 0`: whole seconds per driver connection attempt, including
+  authentication. Waiting for a pool slot and the pool's optional IPv4 lookup happen
+  before this timer starts. `0` disables the limit.
+- `read_timeout_seconds = 0`: whole seconds to wait for each new chunk of reply data
+  after sign-in. `0` disables the limit. A query can be silent until it finishes, so
+  allow time for the server to report cancellation (for example, 40 seconds for
+  `statement_timeout_ms = 30_000`). On expiry the driver closes the connection.
+  A write may have committed. The retry rules in [`query`](@ref) apply.
 - `timestamps_as_text = false`: decode TIMESTAMP and TIMESTAMPTZ columns as `String`
   instead of `DateTime`, for programs that parse them themselves.
 """
@@ -123,6 +137,7 @@ function with_db_pool(f, host::String, user::String, password::String, dbname::S
                       statement_timeout_ms::Union{Int,Nothing} = nothing,
                       lock_timeout_ms::Union{Int,Nothing} = nothing,
                       idle_in_transaction_session_timeout_ms::Union{Int,Nothing} = nothing,
+                      connect_timeout_seconds::Int = 0, read_timeout_seconds::Int = 0,
                       timestamps_as_text::Bool = false)
     # The block's queries would otherwise run on the outer pool's connection.
     isassigned(DB_CONNECTION) && throw(ArgumentError(
@@ -132,6 +147,13 @@ function with_db_pool(f, host::String, user::String, password::String, dbname::S
         throw(ArgumentError("idle_evict_seconds must be a non-negative number, got $idle_evict_seconds"))
     statement_cache_maxsize > 0 ||
         throw(ArgumentError("statement_cache_maxsize must be a positive integer, got $statement_cache_maxsize"))
+    connect_timeout_seconds >= 0 ||
+        throw(ArgumentError("connect_timeout_seconds must not be negative, got $connect_timeout_seconds"))
+    read_timeout_seconds >= 0 ||
+        throw(ArgumentError("read_timeout_seconds must not be negative, got $read_timeout_seconds"))
+    read_timeout_seconds > 0 && !_HAS_READ_TIMEOUT && throw(ArgumentError(
+        "read_timeout_seconds requires a Postgres.jl revision with read_timeout support. " *
+        "Update Postgres.jl to the revision in ScopedPostgres's Project.toml or newer."))
     time_zone === nothing || occursin(r"^[A-Za-z0-9_+\-/:.]+$", time_zone) ||
         throw(ArgumentError("time_zone must be a time zone name such as \"UTC\" or \"America/Denver\""))
     pool = _register_pool!(DBPool(
@@ -146,6 +168,8 @@ function with_db_pool(f, host::String, user::String, password::String, dbname::S
         statement_cache_maxsize,
         prefer_ipv4,
         time_zone,
+        connect_timeout_seconds,
+        read_timeout_seconds,
         _timeout_settings(statement_timeout_ms, lock_timeout_ms, idle_in_transaction_session_timeout_ms),
         timestamps_as_text,
         Threads.Condition(),
@@ -227,10 +251,16 @@ function connect(pool::DBPool)::PgConnection
     catch
         nothing
     end : nothing
-    # two typed dial calls (not one with a Union-typed sslservername kwarg,
-    # whose NamedTuple is then built via runtime apply_type — dynamic under --trim)
-    conn = resolved === nothing ?
-        _dial_no_sni(pool, pool.host) : _dial_with_sni(pool, resolved, pool.host)
+    # Keep the keyword types concrete for juliac --trim. The SNI path always
+    # passes a String and the other path omits sslservername.
+    options = (; dbname=pool.dbname, port=pool.port, application_name=pool.application_name,
+               connect_timeout=pool.connect_timeout_seconds, statement_cache_maxsize=pool.statement_cache_maxsize)
+    kwargs = _HAS_READ_TIMEOUT ? (; options..., read_timeout=pool.read_timeout_seconds) : options
+    conn = if resolved === nothing
+        DBInterface.connect(Postgres.Connection, pool.host, pool.user, pool.password; kwargs...)
+    else
+        DBInterface.connect(Postgres.Connection, resolved, pool.user, pool.password; sslservername=pool.host, kwargs...)
+    end::PgConnection
     try
         _configure_session!(conn, pool)
         if pool.timestamps_as_text
@@ -243,33 +273,6 @@ function connect(pool::DBPool)::PgConnection
         _close_connection!(conn)
         rethrow()
     end
-end
-
-function _dial_with_sni(pool::DBPool, host::String, sslservername::String)::PgConnection
-    return DBInterface.connect(
-        Postgres.Connection,
-        host,
-        pool.user,
-        pool.password;
-        sslservername,
-        dbname=pool.dbname,
-        port=pool.port,
-        application_name=pool.application_name,
-        statement_cache_maxsize=pool.statement_cache_maxsize,
-    )::PgConnection
-end
-
-function _dial_no_sni(pool::DBPool, host::String)::PgConnection
-    return DBInterface.connect(
-        Postgres.Connection,
-        host,
-        pool.user,
-        pool.password;
-        dbname=pool.dbname,
-        port=pool.port,
-        application_name=pool.application_name,
-        statement_cache_maxsize=pool.statement_cache_maxsize,
-    )::PgConnection
 end
 
 # A server or proxy can reap idle connections, which may still look open locally.
@@ -496,9 +499,9 @@ function with_db_connection(f::F; forcenew::Bool=false) where {F}
     reusable = true
     try
         result = @with DB_CONNECTION => conn f()
-        # A transaction `f` opened with raw SQL and left open would keep its locks
-        # while the connection sat idle in the pool.
-        reusable = !_in_transaction(conn)
+        # The block may have caught a timeout that closed the socket, or left a
+        # raw SQL transaction open that would hold locks while the session sits idle.
+        reusable = isopen(conn) && !_in_transaction(conn)
         return result
     catch e
         reusable = _reusable_after_error(conn, e)

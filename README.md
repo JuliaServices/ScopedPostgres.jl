@@ -28,6 +28,13 @@ using Pkg
 Pkg.add(url = "https://github.com/JuliaServices/ScopedPostgres.jl")
 ```
 
+When installing from Git on Julia 1.12, add the Postgres.jl revision listed in
+[`Project.toml`](Project.toml) to your environment first. On upgrade, check that
+your manifest also picked up the new driver revision. Older Postgres.jl builds
+can have the same version number and lack `read_timeout`. With those builds,
+the pool still accepts the default `read_timeout_seconds = 0` and rejects a
+positive limit at pool creation.
+
 ## Example
 
 ```julia
@@ -114,13 +121,26 @@ when its final clause is a `SELECT`. A pinned connection (`with_db_connection`,
 | `statement_timeout_ms` | `nothing` | Abort statements running longer than this many milliseconds. |
 | `lock_timeout_ms` | `nothing` | Abort statements waiting longer than this many milliseconds for a lock. |
 | `idle_in_transaction_session_timeout_ms` | `nothing` | Close sessions idle in a transaction for this many milliseconds. |
+| `connect_timeout_seconds` | `0` | Whole seconds per driver connection attempt, including authentication. |
+| `read_timeout_seconds` | `0` | Whole seconds to wait for each new chunk of reply data. |
 | `timestamps_as_text` | `false` | Decode TIMESTAMP and TIMESTAMPTZ as `String`. |
 | `persist` | `false` | Keep the pool open after `f` returns, until `drain!()`. |
 
-Each timeout defaults to the server setting. Pass `0` to turn it off. The pool
-sets the requested timeouts and time zone together when opening a session,
+The `_ms` timeouts default to the server settings. Pass `0` to turn one off. The pool
+sets the requested server timeouts and time zone together when opening a session,
 before the first transaction. A session keeps its settings between checkouts.
 Use `SET LOCAL` for changes that should last only for one transaction.
+
+The `_seconds` limits run on the client. Both default to `0` (no driver limit).
+Neither bounds the wait for a pool slot. With `prefer_ipv4`, the pool resolves
+the host before the connection timer starts. The read limit applies after sign-in,
+including while the pool configures the session. Each new chunk resets the wait.
+
+A long query can be silent until it finishes. For example, pair
+`statement_timeout_ms = 30_000` with `read_timeout_seconds = 40` to give the
+server time to report cancellation. If the reply never arrives, the driver closes
+the connection and reports SQLSTATE `08006`. A write may already have committed.
+Check its outcome before repeating it. See [Retries](#retries).
 
 ## Trimming
 

@@ -62,7 +62,8 @@ end
 function (@main)(args::Vector{String})::Cint
     port = something(tryparse(Int, get(ENV, "PGPORT", "5432")), 5432)
     ok = ScopedPostgres.with_db_pool(run_checks, get(ENV, "PGHOST", "localhost"), get(ENV, "PGUSER", "postgres"),
-        get(ENV, "PGPASSWORD", ""), get(ENV, "PGDATABASE", "postgres"), port; limit = 4, lock_timeout_ms = 2345)
+        get(ENV, "PGPASSWORD", ""), get(ENV, "PGDATABASE", "postgres"), port; limit = 4, lock_timeout_ms = 2345,
+        connect_timeout_seconds = 10, read_timeout_seconds = 60)
     println(Core.stdout, ok ? "all checks passed" : "some checks failed")
     return ok ? Cint(0) : Cint(1)
 end

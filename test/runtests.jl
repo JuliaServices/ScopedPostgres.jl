@@ -1,4 +1,4 @@
-using Test, Dates, ScopedPostgres, DBInterface
+using Test, Dates, Sockets, ScopedPostgres, DBInterface
 using ScopedPostgres: Postgres
 using Durations: Timestamp
 const SP = ScopedPostgres
@@ -81,10 +81,12 @@ end
             (5432, 100, 300.0, "ScopedPostgres")
         @test (pool.statement_cache_maxsize, pool.prefer_ipv4, pool.time_zone, pool.timestamps_as_text) ==
             (1024, false, "UTC", false)
+        @test (pool.connect_timeout_seconds, pool.read_timeout_seconds) == (0, 0)
     end
     for bad in ((; limit = 0), (; idle_evict_seconds = -1), (; statement_cache_maxsize = 0),
                 (; statement_timeout_ms = -1), (; lock_timeout_ms = -1),
                 (; idle_in_transaction_session_timeout_ms = -1),
+                (; connect_timeout_seconds = -1), (; read_timeout_seconds = -1),
                 (; time_zone = "UTC'; DROP TABLE users; --"))
         @test_throws ArgumentError SP.with_db_pool(() -> nothing, "localhost", "user", "password", "database"; bad...)
     end
@@ -215,9 +217,49 @@ end
 if isempty(get(ENV, "PGHOST", ""))
     @info "PGHOST is not set; skipping the tests that need a database"
 else
-    function with_test_pool(f; kwargs...)
-        SP.with_db_pool(f, ENV["PGHOST"], get(ENV, "PGUSER", "postgres"), get(ENV, "PGPASSWORD", ""),
-            get(ENV, "PGDATABASE", "postgres"), parse(Int, get(ENV, "PGPORT", "5432")); kwargs...)
+    database_port = parse(Int, get(ENV, "PGPORT", "5432"))
+    function with_test_pool(f; host = ENV["PGHOST"], port = database_port, kwargs...)
+        SP.with_db_pool(f, host, get(ENV, "PGUSER", "postgres"), get(ENV, "PGPASSWORD", ""),
+            get(ENV, "PGDATABASE", "postgres"), port; kwargs...)
+    end
+
+    # Keep forwarding requests so PostgreSQL can commit. Drop only replies on
+    # connections open when silence!() runs, or from startup for a stalled dial.
+    function with_relay(f; silent_from_start = false)
+        listener = Sockets.listen(Sockets.localhost, 0)
+        epoch = Ref(0)
+        @sync try
+            @async while isopen(listener)
+                client = try
+                    Sockets.accept(listener)
+                catch
+                    isopen(listener) && rethrow()
+                    break
+                end
+                server, opened = Sockets.connect(ENV["PGHOST"], database_port), epoch[]
+                for (from, to) in ((client, server), (server, client))
+                    @async try
+                        while !eof(from)
+                            data = readavailable(from)
+                            if from === server && (silent_from_start || opened != epoch[])
+                                # The client must close first. Fail instead of hanging if it never does.
+                                timedwait(() -> !isopen(client), 15) == :ok || error("client did not time out")
+                                break
+                            end
+                            write(to, data)
+                        end
+                    catch e
+                        e isa Base.IOError || e isa EOFError || rethrow()
+                    finally
+                        close(from)
+                        close(to)
+                    end
+                end
+            end
+            f(Int(Sockets.getsockname(listener)[2]), () -> (epoch[] += 1))
+        finally
+            close(listener)
+        end
     end
 
     @testset "against a database" begin
@@ -478,6 +520,63 @@ else
                 @test SP.query(@NamedTuple{zone::String}, "SELECT current_setting('TimeZone') AS zone").zone == "UTC"
                 @test SP.query(@NamedTuple{at::DateTime}, "SELECT added_at AS at FROM scopedpostgres_items WHERE id = 'a'").at isa DateTime
                 @test SP.pool_stats().in_pool >= 1
+            end
+
+            @testset "a stalled connection attempt returns its slot" begin
+                with_relay(; silent_from_start = true) do port, _
+                    with_test_pool(; host = "localhost", port, limit = 1, prefer_ipv4 = true,
+                                   connect_timeout_seconds = 1) do
+                        @test_throws "timeout expired while connecting" SP.with_db_connection(() -> nothing)
+                        @test SP.pool_stats() == (limit = 1, in_use = 0, in_pool = 0)
+                    end
+                end
+            end
+
+            @testset "a silent connection is given up and replaced" begin
+                with_relay() do port, silence!
+                    with_test_pool(; host = "127.0.0.1", port, limit = 1, read_timeout_seconds = 1,
+                                   connect_timeout_seconds = 10) do
+                        Session = @NamedTuple{pid::Int}
+                        session() = SP.query(Session, "SELECT pg_backend_pid() AS pid"; retry_on_disconnect = true).pid
+                        before = session()
+                        silence!()
+                        started = time_ns()
+                        replacement = session()
+                        @test 0.9 < (time_ns() - started) / 1e9 < 10
+                        @test replacement != before
+
+                        # A lost BEGIN reply is safe to retry because the body has not run.
+                        silence!()
+                        runs = Ref(0)
+                        @test SP.transaction() do
+                            runs[] += 1
+                            session()
+                        end != replacement
+                        @test runs[] == 1
+
+                        # Cache the INSERT so the reply we lose is for execution, not preparation.
+                        insert = "INSERT INTO scopedpostgres_items (id, name) VALUES (md5(random()::text), \$1)"
+                        SP.execute(insert, ("Warmup",))
+                        silence!()
+                        err = try
+                            SP.execute(insert, ("Lost reply",))
+                        catch e
+                            e
+                        end
+                        @test SP.sqlstate(err) == "08006"
+                        @test SP.pool_stats() == (limit = 1, in_use = 0, in_pool = 0)
+                        @test SP.query(@NamedTuple{n::Int},
+                            "SELECT count(*) AS n FROM scopedpostgres_items WHERE name = 'Lost reply'").n == 1
+
+                        # Even if the caller handles the timeout, the closed socket must leave the pool.
+                        SP.with_db_connection() do
+                            silence!()
+                            @test_throws Postgres.Error session()
+                            @test !isopen(SP.current_connection())
+                        end
+                        @test SP.pool_stats() == (limit = 1, in_use = 0, in_pool = 0)
+                    end
+                end
             end
             SP.execute("DROP TABLE scopedpostgres_items")
         end
