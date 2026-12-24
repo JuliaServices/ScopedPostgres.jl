@@ -28,6 +28,13 @@ using Pkg
 Pkg.add(url = "https://github.com/JuliaServices/ScopedPostgres.jl")
 ```
 
+When installing from Git on Julia 1.12, add the Postgres.jl revision listed in
+[`Project.toml`](Project.toml) to your environment first. On upgrade, check that
+your manifest also picked up the new driver revision. Older Postgres.jl builds
+can have the same version number and lack `read_timeout`. With those builds,
+the pool still accepts the default `read_timeout_seconds = 0` and rejects a
+positive limit at pool creation.
+
 ## Example
 
 ```julia
