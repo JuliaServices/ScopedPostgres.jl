@@ -77,7 +77,8 @@ before returning for this reason.
 `ScopedPostgres.after_commit(f)` runs `f()` after PostgreSQL confirms the outermost
 `transaction` or `read_snapshot` committed, before the call returns. Callbacks run in
 registration order. Outside a transaction, `f()` runs immediately. In both cases a
-callback failure is logged and later callbacks still run.
+callback failure goes to Julia's `@error` logger and later callbacks still run.
+Builds that disable logging, including some trimmed builds, omit the message.
 
 Start a task in the callback if it should outlive the transaction. An enclosing
 `with_db_connection` still holds its connection, so finish the task before that block

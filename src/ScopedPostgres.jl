@@ -644,7 +644,8 @@ in_transaction() = isassigned(_TRANSACTION)
 Run `f()` after PostgreSQL confirms the outermost [`transaction`](@ref) or
 [`read_snapshot`](@ref) committed, before that call returns. A rollback, failed commit
 or lost commit reply skips the callbacks. Outside a transaction, run `f()` immediately.
-In either case, exceptions from `f` are logged and the next callback still runs.
+In either case, exceptions from `f` go to Julia's `@error` logger and the next
+callback still runs.
 
 Callbacks run in registration order, outside the transaction. Queries in a callback
 or a task it starts check out their own connections unless an enclosing

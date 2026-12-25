@@ -29,13 +29,17 @@ function run_checks()::Bool
         ScopedPostgres.query(Item, "SELECT id, name, size FROM trim_items WHERE id = 'c'") === nothing
     end
     ok &= check("transaction rolls back", rolled_back)
-    committed = Ref(0)
-    ScopedPostgres.transaction() do
-        ScopedPostgres.after_commit(() -> committed[] += 1)
-        ScopedPostgres.after_commit(() -> error("logged, not thrown"))
-        ScopedPostgres.after_commit(() -> committed[] += 1)
+    order = Int[]
+    result = ScopedPostgres.transaction() do
+        ScopedPostgres.after_commit(() -> push!(order, 1))
+        ScopedPostgres.after_commit() do
+            push!(order, 2)
+            error("callback failed")
+        end
+        ScopedPostgres.after_commit(() -> push!(order, 3))
+        42
     end
-    ok &= check("after_commit", committed[] == 2)
+    ok &= check("after_commit", result == 42 && order == [1, 2, 3])
     level = ScopedPostgres.read_snapshot() do
         ScopedPostgres.query(@NamedTuple{level::String},
             "SELECT current_setting('transaction_isolation') AS level").level
