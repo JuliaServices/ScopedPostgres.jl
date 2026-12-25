@@ -10,6 +10,8 @@ it, and give it back. No connection object is passed around.
 - Typed rows: ask for a `NamedTuple` (or any struct Postgres.jl can decode into).
 - Transactions on one connection, nested ones joining the outer one, and repeatable-read
   snapshots for reads that must agree with each other.
+- Work that waits for the commit (`after_commit`), such as sending an email the
+  transaction recorded. It never happens when the transaction rolls back.
 - A new `SELECT` and every statement in a transaction prepare and run in one round
   trip. Other statements prepare separately on first use so the pool can replace
   a dead connection before sending the write. Repeated statements take one trip.
@@ -53,6 +55,8 @@ ScopedPostgres.with_db_pool("localhost", "app", ENV["PGPASSWORD"], "appdb"; limi
     ScopedPostgres.transaction() do
         ScopedPostgres.execute("UPDATE items SET size = size + 1 WHERE id = \$1", ("a",))
         ScopedPostgres.execute("INSERT INTO items VALUES (\$1, \$2, \$3)", ("b", "Bravo", nothing))
+        # Runs once the block's changes are saved, and not at all if they roll back.
+        ScopedPostgres.after_commit(() -> println("saved"))
     end
 
     ScopedPostgres.queryall(Item, "SELECT id, name, size FROM items ORDER BY id")
@@ -66,7 +70,8 @@ Parameters are a tuple or a `Vector{Any}` of `String`, `Int`,
 
 A task started inside `with_db_connection` or `transaction` inherits its connection;
 finish it before the block ends. `spawn_read` inside one of those blocks runs its read
-before returning for this reason.
+before returning for this reason. A task that should outlive a transaction, such as one
+that sends an email, belongs in `after_commit`.
 
 ## Retries
 
@@ -103,6 +108,8 @@ when its final clause is a `SELECT`. A pinned connection (`with_db_connection`,
   default), while Postgres.jl decodes a `timestamptz` to UTC. With another `time_zone`,
   pass instants as text with an offset.
 - `read_snapshot` inside a `transaction` runs in that transaction, at its isolation level.
+- `after_commit` follows the whole transaction. A function given to it still runs when the
+  statements before it were undone with `ROLLBACK TO SAVEPOINT`.
 - After `invalidate_schema!`, and while a broken connection is closing, the pool can have
   a few more than `limit` sessions open for a moment.
 

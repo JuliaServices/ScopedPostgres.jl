@@ -607,6 +607,50 @@ const IN_TRANSACTION = ScopedValue{Bool}(false)
 "Whether the current task is inside a [`transaction`](@ref) (or a [`read_snapshot`](@ref))."
 in_transaction() = IN_TRANSACTION[]
 
+# A function to call later. Calling a `Function`-typed value is a dynamic call, which a
+# trimmed program cannot compile, so `f` is compiled to a C function pointer up front.
+struct _Callback
+    pointer::Ptr{Cvoid}
+    f::Any
+end
+
+_call(f::F) where {F} = (f(); nothing)
+@generated _call_pointer(::Type{F}) where {F} = :(@cfunction(_call, Cvoid, (Ref{$F},)))
+
+# The `after_commit` functions of the transaction in progress.
+const _AFTER_COMMIT = ScopedValue{Vector{_Callback}}()
+
+"""
+    after_commit(f)
+
+Run `f()` when the current [`transaction`](@ref) has committed, before `transaction`
+returns. If the transaction rolls back, `f` never runs. With no transaction open, `f()`
+runs now, so a function that may be called either way needs only this one call.
+
+Use it for work that needs the committed rows, such as starting a task that sends an email
+the transaction recorded. `f` runs outside the transaction: its queries take their own
+connection, and so does a task it starts. Only a transaction inside
+[`with_db_connection`](@ref) leaves them sharing the connection that block holds.
+
+Functions run one after another, in the order they were given. The changes are saved by
+then, so an exception from `f` is logged instead of thrown, and the next function still
+runs.
+"""
+function after_commit(f::F) where {F}
+    callback = _Callback(_call_pointer(F), f)
+    IN_TRANSACTION[] ? push!(_AFTER_COMMIT[], callback) : _run_callback(callback)
+    return nothing
+end
+
+function _run_callback(callback::_Callback)
+    try
+        ccall(callback.pointer, Cvoid, (Any,), callback.f)
+    catch e
+        @error "a function given to after_commit failed" error = error_brief(e)
+    end
+    return nothing
+end
+
 """
     transaction(f; mock = false)
 
@@ -615,20 +659,28 @@ and rolls back when `f` throws. A nested `transaction` joins the outer one. If t
 connection fails before the transaction begins, it is retried once on a fresh connection,
 unless it started inside `with_db_connection`, whose connection the retry would reuse.
 Statements inside a transaction are never retried. A task started inside the block
-inherits the transaction's connection: finish it before the block ends.
-`mock = true` runs `f()` without a transaction.
+inherits the transaction's connection: finish it before the block ends, or start it with
+[`after_commit`](@ref). `mock = true` runs `f()` without a transaction.
 """
 function transaction(f::F; mock::Bool=false) where {F}
     (IN_TRANSACTION[] || mock) && return f()
     return _run_transaction(f, "")
 end
 
-# Run `f()` in a new transaction that begins with `mode`, such as `"READ ONLY"`.
+# Run `f()` in a new transaction that begins with `mode`, such as `"READ ONLY"`, then the
+# functions it gave to `after_commit`.
 function _run_transaction(f::F, mode::String) where {F}
+    callbacks = _Callback[]
+    result = _commit(f, mode, callbacks)
+    foreach(_run_callback, callbacks)
+    return result
+end
+
+function _commit(f::F, mode::String, callbacks::Vector{_Callback}) where {F}
     for attempt in 1:2
         begun = Ref(false)
         try
-            return @with IN_TRANSACTION => true begin
+            return @with IN_TRANSACTION => true _AFTER_COMMIT => callbacks begin
                 with_db_connection(; forcenew = attempt == 2) do
                     DBInterface.transaction(_get_db_connection(); mode) do
                         begun[] = true

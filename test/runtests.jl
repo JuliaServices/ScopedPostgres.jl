@@ -346,6 +346,74 @@ else
                 end
             end
 
+            @testset "after a commit" begin
+                count_items() = SP.query(@NamedTuple{n::Int}, "SELECT count(*)::int AS n FROM scopedpostgres_items").n
+                before = count_items()
+                ran = String[]
+                result = SP.transaction() do
+                    SP.execute("INSERT INTO scopedpostgres_items (id, name) VALUES ('d', 'Delta')")
+                    SP.after_commit(() -> push!(ran, "first, $(SP.in_transaction()), $(count_items() - before)"))
+                    # A nested transaction joins the outer one, and so do its functions.
+                    SP.transaction(() -> SP.after_commit(() -> push!(ran, "second")))
+                    @test isempty(ran)
+                    "the block's value"
+                end
+                @test result == "the block's value"
+                @test ran == ["first, false, 1", "second"]
+
+                # A task started there does not inherit the transaction or its connection.
+                task = Ref{Task}()
+                SP.transaction() do
+                    SP.after_commit(() -> task[] = @async (SP.in_transaction(), isassigned(SP.DB_CONNECTION)))
+                end
+                @test fetch(task[]) == (false, false)
+
+                # Nothing runs after a rollback, whether the block or its commit fails.
+                empty!(ran)
+                @test_throws ErrorException SP.transaction() do
+                    SP.after_commit(() -> push!(ran, "after the block threw"))
+                    error("roll it back")
+                end
+                err = try
+                    SP.transaction() do
+                        SP.execute("""
+                            CREATE TEMP TABLE scopedpostgres_deferred (id INT UNIQUE DEFERRABLE INITIALLY DEFERRED)
+                            ON COMMIT DROP""")
+                        SP.execute("INSERT INTO scopedpostgres_deferred VALUES (1), (1)")
+                        SP.after_commit(() -> push!(ran, "after the commit failed"))
+                    end
+                catch e
+                    e
+                end
+                @test SP.sqlstate(err) == "23505"
+                @test isempty(ran)
+
+                # The changes are saved, so a failure is logged and the next function runs.
+                @test_logs (:error, "a function given to after_commit failed") SP.transaction() do
+                    SP.after_commit(() -> error("no mail server"))
+                    SP.after_commit(() -> push!(ran, "still ran"))
+                end
+                @test ran == ["still ran"]
+
+                # A function may use a transaction, whose own functions run after it commits.
+                empty!(ran)
+                SP.transaction() do
+                    SP.after_commit() do
+                        SP.transaction(() -> SP.after_commit(() -> push!(ran, "inner")))
+                        push!(ran, "outer")
+                    end
+                end
+                @test ran == ["inner", "outer"]
+
+                # Without a transaction, a function runs at once.
+                empty!(ran)
+                SP.after_commit(() -> push!(ran, "at once"))
+                SP.transaction(() -> SP.after_commit(() -> push!(ran, "mocked")); mock = true)
+                @test ran == ["at once", "mocked"]
+                @test_logs (:error, "a function given to after_commit failed") SP.after_commit(() -> error("no mail server"))
+                SP.execute("DELETE FROM scopedpostgres_items WHERE id = 'd'")
+            end
+
             @testset "one row or none" begin
                 @test_throws ArgumentError SP.query(@NamedTuple{n::Int}, "SELECT n FROM generate_series(1, 2) n")
                 @test_throws ArgumentError SP.query(Any, "SELECT n FROM generate_series(1, 2) n")
