@@ -194,7 +194,10 @@ end
 
 @testset "spawned reads" begin
     SP.with_db_pool("localhost", "user", "password", "database"; limit = 4) do
-        @test fetch(SP.spawn_read(() -> 6 * 7, Int)) == 42
+        read = SP.spawn_read(() -> 6 * 7, Int)
+        @test read isa SP.SpawnedRead{Int}
+        @test @inferred(fetch(read)) == 42
+        @test_throws TypeError fetch(SP.spawn_read(() -> 42.0, Int))
         # The caller sees the read's own exception.
         @test_throws ArgumentError("bad id") fetch(SP.spawn_read(() -> throw(ArgumentError("bad id")), Int))
         # Half the pool's limit of reads (2) run at once; the next runs before spawn_read returns.
@@ -377,6 +380,7 @@ else
                     items = SP.spawn_queryall(Item, "SELECT id, name, size FROM scopedpostgres_items ORDER BY id")
                     none = SP.spawn_query(Item, "SELECT id, name, size FROM scopedpostgres_items WHERE id = \$1", ("z",))
                     one = SP.spawn_query(N, "SELECT 1 AS n")
+                    @test items isa SP.SpawnedRows{Item}
                     # Held back until something needs an answer, then sent in one round trip.
                     batch = sent_with(items)
                     @test isopen(batch)
@@ -485,7 +489,10 @@ else
                 # Outside a transaction a read runs on its own.
                 @test fetch(SP.spawn_query(N, "SELECT 1 AS n")) == (n = 1,)
                 SP.with_db_connection() do
-                    @test istaskdone(SP.spawn_queryall(N, "SELECT 1 AS n").source)
+                    rows = SP.spawn_queryall(N, "SELECT 1 AS n")
+                    @test rows isa SP.SpawnedRows{N}
+                    @test istaskdone(rows.source)
+                    @test @inferred(fetch(rows)) == [(n = 1,)]
                 end
             end
 
