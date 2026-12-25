@@ -5,7 +5,8 @@ Run [Postgres.jl](https://github.com/JuliaDatabases/Postgres.jl) queries on pool
 connections that a scope carries: [`with_db_pool`](@ref) sets the pool for a block of
 code, and [`query`](@ref), [`queryall`](@ref), [`execute`](@ref), [`transaction`](@ref),
 and [`read_snapshot`](@ref) inside it check a connection out, use it, and give it back.
-Queries that fail before they could have run are retried once on a fresh connection.
+A stale session or a connection lost during preparation can be retried once on a
+fresh connection. Retrying a `SELECT` after a lost reply requires `retry_on_disconnect = true`.
 The code is written to compile with `juliac --trim=safe`.
 """
 module ScopedPostgres
@@ -14,9 +15,8 @@ using Dates, Postgres, DBInterface, Sockets
 using Durations: Timestamp
 using Base.ScopedValues: ScopedValue, @with
 
-# The concrete connection and statement types, so pool code stays statically typed.
+# The concrete connection type, so pool code stays statically typed.
 const PgConnection = Postgres.Connection{Postgres.Statement{Postgres.PostgresStyle}, Postgres.PostgresStyle}
-const PgStatement = Postgres.Statement{Postgres.PostgresStyle}
 
 """
 The SQLSTATE code of a PostgreSQL error, such as `\"23505\"`, or `nothing` for other errors.
@@ -42,6 +42,9 @@ mutable struct DBPool
     statement_cache_maxsize::Int
     prefer_ipv4::Bool
     time_zone::Union{String,Nothing}
+    connect_timeout_seconds::Int
+    read_timeout_seconds::Int
+    timeout_settings::Union{String,Nothing}
     timestamps_as_text::Bool
     condition::Threads.Condition
     idle::Vector{PgConnection}
@@ -54,19 +57,39 @@ end
 
 const DB_POOL = ScopedValue{DBPool}()
 const DB_CONNECTION = ScopedValue{PgConnection}()
-const QUERY_COUNTER = ScopedValue{Threads.Atomic{Int}}()
+
+struct _QueryCounter
+    statements::Threads.Atomic{Int}
+    round_trips::Threads.Atomic{Int}
+end
+_QueryCounter() = _QueryCounter(Threads.Atomic{Int}(0), Threads.Atomic{Int}(0))
+
+const QUERY_COUNTER = ScopedValue{_QueryCounter}()
 
 """
     with_query_counter(f)
 
 Run `f()` counting the [`query`](@ref), [`queryall`](@ref), and [`execute`](@ref) calls
-inside it; read the count with [`query_count`](@ref). A retry counts again.
+inside it, spawned ones included. Read the counts with [`query_count`](@ref) and
+[`round_trip_count`](@ref). A retry counts again.
 """
-with_query_counter(f) = @with QUERY_COUNTER => Threads.Atomic{Int}(0) f()
+with_query_counter(f) = @with QUERY_COUNTER => _QueryCounter() f()
 
 "The number of statements run so far inside the current [`with_query_counter`](@ref), or 0 outside one."
-query_count() = isassigned(QUERY_COUNTER) ? QUERY_COUNTER[][] : 0
-_count_query!() = isassigned(QUERY_COUNTER) && Threads.atomic_add!(QUERY_COUNTER[], 1)
+query_count() = isassigned(QUERY_COUNTER) ? QUERY_COUNTER[].statements[] : 0
+
+"""
+    round_trip_count() -> Int
+
+Count one trip per statement or batch and one each to begin and end a transaction.
+Returns 0 outside [`with_query_counter`](@ref). This counts calls to the driver. It
+excludes connection setup, separate write preparation and any extra trips the driver
+needs to send a large batch.
+"""
+round_trip_count() = isassigned(QUERY_COUNTER) ? QUERY_COUNTER[].round_trips[] : 0
+
+_count_query!() = isassigned(QUERY_COUNTER) && Threads.atomic_add!(QUERY_COUNTER[].statements, 1)
+_count_round_trip!() = isassigned(QUERY_COUNTER) && Threads.atomic_add!(QUERY_COUNTER[].round_trips, 1)
 
 const _LIVE_POOLS = IdDict{DBPool,Nothing}()
 const _LIVE_POOLS_LOCK = ReentrantLock()
@@ -108,6 +131,18 @@ Keywords:
   the host name for TLS (SNI). Falls back to the name when it does not resolve.
 - `time_zone = "UTC"`: the session time zone set on each new connection (`nothing`
   leaves the server default). TIMESTAMPTZ values are rendered in it.
+- `statement_timeout_ms`, `lock_timeout_ms` and `idle_in_transaction_session_timeout_ms`:
+  PostgreSQL timeouts in milliseconds. The default `nothing` leaves each server
+  setting alone. Use `0` to disable a timeout. These apply to new sessions
+  before the first statement or transaction.
+- `connect_timeout_seconds = 0`: whole seconds per driver connection attempt, including
+  authentication. Waiting for a pool slot and the pool's optional IPv4 lookup happen
+  before this timer starts. `0` disables the limit.
+- `read_timeout_seconds = 0`: whole seconds to wait for each new chunk of reply data
+  after sign-in. `0` disables the limit. A query can be silent until it finishes, so
+  allow time for the server to report cancellation (for example, 40 seconds for
+  `statement_timeout_ms = 30_000`). On expiry the driver closes the connection.
+  A write may have committed. The retry rules in [`query`](@ref) apply.
 - `timestamps_as_text = false`: decode TIMESTAMP and TIMESTAMPTZ columns as `String`
   instead of `DateTime`, for programs that parse them themselves.
 """
@@ -115,6 +150,10 @@ function with_db_pool(f, host::String, user::String, password::String, dbname::S
                       persist::Bool = false, limit::Int = 100, idle_evict_seconds::Real = 300.0,
                       application_name::String = "ScopedPostgres", statement_cache_maxsize::Int = 1024,
                       prefer_ipv4::Bool = false, time_zone::Union{String,Nothing} = "UTC",
+                      statement_timeout_ms::Union{Int,Nothing} = nothing,
+                      lock_timeout_ms::Union{Int,Nothing} = nothing,
+                      idle_in_transaction_session_timeout_ms::Union{Int,Nothing} = nothing,
+                      connect_timeout_seconds::Int = 0, read_timeout_seconds::Int = 0,
                       timestamps_as_text::Bool = false)
     # The block's queries would otherwise run on the outer pool's connection.
     isassigned(DB_CONNECTION) && throw(ArgumentError(
@@ -124,6 +163,10 @@ function with_db_pool(f, host::String, user::String, password::String, dbname::S
         throw(ArgumentError("idle_evict_seconds must be a non-negative number, got $idle_evict_seconds"))
     statement_cache_maxsize > 0 ||
         throw(ArgumentError("statement_cache_maxsize must be a positive integer, got $statement_cache_maxsize"))
+    connect_timeout_seconds >= 0 ||
+        throw(ArgumentError("connect_timeout_seconds must not be negative, got $connect_timeout_seconds"))
+    read_timeout_seconds >= 0 ||
+        throw(ArgumentError("read_timeout_seconds must not be negative, got $read_timeout_seconds"))
     time_zone === nothing || occursin(r"^[A-Za-z0-9_+\-/:.]+$", time_zone) ||
         throw(ArgumentError("time_zone must be a time zone name such as \"UTC\" or \"America/Denver\""))
     pool = _register_pool!(DBPool(
@@ -138,6 +181,9 @@ function with_db_pool(f, host::String, user::String, password::String, dbname::S
         statement_cache_maxsize,
         prefer_ipv4,
         time_zone,
+        connect_timeout_seconds,
+        read_timeout_seconds,
+        _timeout_settings(statement_timeout_ms, lock_timeout_ms, idle_in_transaction_session_timeout_ms),
         timestamps_as_text,
         Threads.Condition(),
         PgConnection[],
@@ -173,6 +219,40 @@ function pool_stats()
     end
 end
 
+# Only fixed setting names and validated integers enter this SQL. Build it
+# once per pool, so callers do not have to configure or track checkouts.
+function _timeout_settings(stmt, wait, idle)
+    stmt === nothing && wait === nothing && idle === nothing && return nothing
+    settings = String[]
+    for (name, ms) in (("statement_timeout", stmt), ("lock_timeout", wait),
+                       ("idle_in_transaction_session_timeout", idle))
+        ms === nothing && continue
+        0 <= ms <= typemax(Int32) ||
+            throw(ArgumentError("$(name)_ms must be between 0 and $(typemax(Int32))"))
+        push!(settings, "pg_catalog.set_config('$name', '$ms', false) AS $name")
+    end
+    return join(settings, ", ")
+end
+
+function _configure_session!(conn::PgConnection, pool::DBPool)
+    zone = pool.time_zone
+    settings = pool.timeout_settings
+    if settings === nothing
+        zone === nothing || DBInterface.execute(conn, string("SET TIME ZONE '", zone, "'"))
+        return
+    end
+    # Apply all settings in the same round trip, before a transaction can
+    # roll them back or a snapshot can restrict what statements may run.
+    prefix = zone === nothing ? "SELECT " : "SELECT pg_catalog.set_config('TimeZone', '$zone', false), "
+    try
+        DBInterface.execute(conn, string(prefix, settings))
+    catch e
+        # No user statement has reached this connection yet.
+        e isa Exception ? throw(StatementNotRun(e)) : rethrow()
+    end
+    return
+end
+
 function connect(pool::DBPool)::PgConnection
     pool.draining[] && error("Database pool is shutting down")
     # With `prefer_ipv4`, resolve with libc and dial the IPv4 address, keeping TLS
@@ -184,14 +264,18 @@ function connect(pool::DBPool)::PgConnection
     catch
         nothing
     end : nothing
-    # two typed dial calls (not one with a Union-typed sslservername kwarg,
-    # whose NamedTuple is then built via runtime apply_type — dynamic under --trim)
-    conn = resolved === nothing ?
-        _dial_no_sni(pool, pool.host) : _dial_with_sni(pool, resolved, pool.host)
+    # Keep the keyword types concrete for juliac --trim. The SNI path always
+    # passes a String and the other path omits sslservername.
+    kwargs = (; dbname=pool.dbname, port=pool.port, application_name=pool.application_name,
+              connect_timeout=pool.connect_timeout_seconds, read_timeout=pool.read_timeout_seconds,
+              statement_cache_maxsize=pool.statement_cache_maxsize)
+    conn = if resolved === nothing
+        DBInterface.connect(Postgres.Connection, pool.host, pool.user, pool.password; kwargs...)
+    else
+        DBInterface.connect(Postgres.Connection, resolved, pool.user, pool.password; sslservername=pool.host, kwargs...)
+    end::PgConnection
     try
-        # PostgreSQL renders TIMESTAMPTZ values in the session time zone.
-        zone = pool.time_zone
-        zone === nothing || DBInterface.execute(conn, string("SET TIME ZONE '", zone, "'"))
+        _configure_session!(conn, pool)
         if pool.timestamps_as_text
             # TIMESTAMP (1114) and TIMESTAMPTZ (1184) arrive as the server's text.
             conn.type_registry[1114] = Postgres.API.TypeInfo(String, nothing)
@@ -202,33 +286,6 @@ function connect(pool::DBPool)::PgConnection
         _close_connection!(conn)
         rethrow()
     end
-end
-
-function _dial_with_sni(pool::DBPool, host::String, sslservername::String)::PgConnection
-    return DBInterface.connect(
-        Postgres.Connection,
-        host,
-        pool.user,
-        pool.password;
-        sslservername,
-        dbname=pool.dbname,
-        port=pool.port,
-        application_name=pool.application_name,
-        statement_cache_maxsize=pool.statement_cache_maxsize,
-    )::PgConnection
-end
-
-function _dial_no_sni(pool::DBPool, host::String)::PgConnection
-    return DBInterface.connect(
-        Postgres.Connection,
-        host,
-        pool.user,
-        pool.password;
-        dbname=pool.dbname,
-        port=pool.port,
-        application_name=pool.application_name,
-        statement_cache_maxsize=pool.statement_cache_maxsize,
-    )::PgConnection
 end
 
 # A server or proxy can reap idle connections, which may still look open locally.
@@ -455,9 +512,9 @@ function with_db_connection(f::F; forcenew::Bool=false) where {F}
     reusable = true
     try
         result = @with DB_CONNECTION => conn f()
-        # A transaction `f` opened with raw SQL and left open would keep its locks
-        # while the connection sat idle in the pool.
-        reusable = !_in_transaction(conn)
+        # The block may have caught a timeout that closed the socket, or left a
+        # raw SQL transaction open that would hold locks while the session sits idle.
+        reusable = isopen(conn) && !_in_transaction(conn)
         return result
     catch e
         reusable = _reusable_after_error(conn, e)
@@ -469,6 +526,13 @@ end
 
 function _get_db_connection()
     isassigned(DB_CONNECTION) || error("No database connection set. Run this inside `with_db_connection` or `transaction`.")
+    if in_transaction()
+        tx = _TRANSACTION[]
+        @lock tx.lock begin
+            _check_open(tx)
+            _send_reads!(tx)
+        end
+    end
     return DB_CONNECTION[]
 end
 
@@ -477,7 +541,8 @@ end
 
 The connection the current [`with_db_connection`](@ref) or [`transaction`](@ref) block
 holds, for driver calls such as `DBInterface.execute(conn, "SAVEPOINT s")`. Throws
-outside one.
+outside one. Call it again for each statement: it first sends the reads that
+[`spawn_queryall`](@ref) holds back, which the driver knows nothing about.
 """
 current_connection() = _get_db_connection()
 
@@ -558,10 +623,81 @@ function __init__()
     atexit(drain!)
 end
 
-const IN_TRANSACTION = ScopedValue{Bool}(false)
+# A trimmed program cannot dispatch on an arbitrary function from a list. Keep the
+# function alive alongside a pointer to the specialization that knows its type.
+struct _Callback
+    pointer::Ptr{Cvoid}
+    f::Any
+end
+
+function _run_callback(f::F) where {F}
+    try
+        f()
+    catch e
+        # Neither the function nor a failing logger may throw across @cfunction.
+        try
+            @error "a function given to after_commit failed" error = error_brief(e)
+        catch
+        end
+    end
+    return nothing
+end
+
+@generated _call_pointer(::Type{F}) where {F} = :(@cfunction(_run_callback, Cvoid, (Ref{$F},)))
+_call(callback::_Callback) = ccall(callback.pointer, Cvoid, (Any,), callback.f)
+
+# Child tasks inherit the transaction. Use the driver's connection lock so that checking
+# the scope, queuing or sending a statement and closing the scope cannot race each other.
+mutable struct _Transaction
+    const lock::ReentrantLock
+    const snapshot::Bool
+    const owns_commit::Bool
+    ended::Bool
+    callbacks::Union{Nothing,Vector{_Callback}}
+    reads::Union{Nothing,Postgres.Batch{Postgres.PostgresStyle}}
+    const readers::Vector{Task}
+    error::Union{Nothing,Postgres.Error}
+end
+
+const _TRANSACTION = ScopedValue{_Transaction}()
 
 "Whether the current task is inside a [`transaction`](@ref) (or a [`read_snapshot`](@ref))."
-in_transaction() = IN_TRANSACTION[]
+in_transaction() = isassigned(_TRANSACTION)
+
+"""
+    after_commit(f) -> nothing
+
+Run `f()` after PostgreSQL confirms the outermost [`transaction`](@ref) or
+[`read_snapshot`](@ref) committed, before that call returns. A rollback, failed commit
+or lost commit reply skips the callbacks. Outside a transaction, run `f()` immediately.
+In either case, exceptions from `f` go to Julia's `@error` logger and the next
+callback still runs.
+
+Callbacks run in registration order, outside the transaction. Queries in a callback
+or a task it starts check out their own connections unless an enclosing
+[`with_db_connection`](@ref) still holds one. Finish such tasks before that block ends.
+
+Register callbacks before the transaction block ends. A late registration from a
+child task throws `ArgumentError`, as does registration when raw SQL or the driver
+controls the outer transaction.
+"""
+function after_commit(f::F) where {F}
+    if !in_transaction()
+        isassigned(DB_CONNECTION) && _in_transaction(DB_CONNECTION[]) &&
+            throw(ArgumentError("after_commit requires ScopedPostgres to manage the outer transaction"))
+        return _run_callback(f)
+    end
+    tx = _TRANSACTION[]
+    callback = _Callback(_call_pointer(F), f)
+    @lock tx.lock begin
+        tx.owns_commit && !tx.ended || throw(ArgumentError(
+            "after_commit requires an active ScopedPostgres block that controls the outer commit"))
+        callbacks = tx.callbacks
+        callbacks === nothing && (callbacks = tx.callbacks = _Callback[])
+        push!(callbacks, callback)
+    end
+    return nothing
+end
 
 """
     transaction(f; mock = false)
@@ -570,31 +706,63 @@ Run `f()` inside one database transaction on one connection: it commits when `f`
 and rolls back when `f` throws. A nested `transaction` joins the outer one. If the
 connection fails before the transaction begins, it is retried once on a fresh connection,
 unless it started inside `with_db_connection`, whose connection the retry would reuse.
-Statements inside a transaction are never retried. A task started inside the block
-inherits the transaction's connection: finish it before the block ends.
+Statements inside a transaction are never retried. If PostgreSQL rejects a statement
+because an earlier one failed, the block reports the original error until a successful
+rollback to a savepoint. A task started inside the block inherits its connection.
+Finish the task before the block ends, or start it with [`after_commit`](@ref).
 `mock = true` runs `f()` without a transaction.
 """
 function transaction(f::F; mock::Bool=false) where {F}
-    (IN_TRANSACTION[] || mock) && return f()
+    (in_transaction() || mock) && return f()
+    return _run_transaction(f, false)
+end
+
+function _run_transaction(f::F, snapshot::Bool) where {F}
+    result, callbacks = _commit(f, snapshot)
+    callbacks === nothing || foreach(_call, callbacks)
+    return result
+end
+
+function _commit(f::F, snapshot::Bool) where {F}
+    mode = snapshot ? "ISOLATION LEVEL REPEATABLE READ READ ONLY" : ""
     for attempt in 1:2
         begun = Ref(false)
         try
-            return @with IN_TRANSACTION => true begin
-                with_db_connection(; forcenew = attempt == 2) do
-                    DBInterface.transaction(_get_db_connection()) do
-                        begun[] = true
-                        return f()
+            return with_db_connection(; forcenew = attempt == 2) do
+                conn = _get_db_connection()
+                # In an existing transaction the driver only releases a savepoint.
+                tx = _Transaction(conn.lock, snapshot, !_in_transaction(conn), false, nothing, nothing, Task[], nothing)
+                _count_round_trip!() # BEGIN
+                result = DBInterface.transaction(conn; mode) do
+                    begun[] = true
+                    completed = false
+                    value = try
+                        answer = @with _TRANSACTION => tx f()
+                        completed = true
+                        answer
+                    finally
+                        _end!(tx, completed)
                     end
+                    # COMMIT on a failed transaction would report only a rollback.
+                    if tx.error !== nothing && conn.socket.ready_status == UInt8('E')
+                        throw(tx.error)
+                    end
+                    # A manual ROLLBACK leaves nothing to commit. An unclosed driver
+                    # transaction turns the commit into a savepoint release.
+                    if tx.callbacks !== nothing && (!conn.server_in_transaction || conn.transaction_depth != 1)
+                        throw(ArgumentError("leave the outer transaction open for ScopedPostgres to commit"))
+                    end
+                    return value
                 end
+                return result, tx.callbacks
             end
         catch e
-            # A protocol desync or dead socket at BEGIN — before the body ran —
-            # means we drew a corrupted pooled connection (see _connection_ready).
-            # with_db_connection already closed it; the whole transaction is safe
-            # to retry exactly once on a guaranteed-fresh connection.
-            # A caller holding a connection would get the same broken one back.
+            # A connection failure during session setup or BEGIN leaves the
+            # body untouched. Retry once on a fresh connection, unless the
+            # caller holds a connection that the retry would have to reuse.
+            cause = _pg_cause(e)
             retryable = attempt == 1 && !begun[] && !isassigned(DB_CONNECTION) &&
-                (_is_connection_error(e) || _is_stale_session_error(e))
+                (_is_connection_error(cause) || _is_stale_session_error(cause))
             retryable || rethrow()
         end
     end
@@ -610,21 +778,27 @@ a write between them could otherwise leave half old and half new. Inside a
 [`transaction`](@ref), `f()` joins that transaction at its isolation level instead,
 because PostgreSQL sets the level before a transaction's first statement.
 """
-function read_snapshot(f; mock::Bool=false)
-    (IN_TRANSACTION[] || mock) && return f()
-    return transaction() do
-        execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-        return f()
-    end
+function read_snapshot(f::F; mock::Bool=false) where {F}
+    (in_transaction() || mock) && return f()
+    return _run_transaction(f, true)
 end
 
+# Only query handles can hold a BatchResult. Otherwise trimming fetch requires a
+# database decoder for every result type a function can return, including vectors.
 "A read started by [`spawn_read`](@ref); `fetch` returns its `T` result."
 struct SpawnedRead{T}
-    task::Task
+    source::Task
 end
 
 "Reads `spawn_read` is running concurrently, across all requests."
 const _CONCURRENT_READS = Threads.Atomic{Int}(0)
+
+# Run `f()` on a new task of the caller's thread. A trimmed program lacks the code of a task
+# whose function captures nothing (JuliaLang/julia#65822), so this one always captures a `Ref`.
+function _start_task(f::F) where {F}
+    held = Ref(f)
+    return @async held[]()
+end
 
 """
     spawn_read(f, T) -> SpawnedRead{T}
@@ -637,67 +811,205 @@ The task runs on the caller's thread: reads overlap while they wait on the
 database but never compile code at the same moment on two threads, which
 Julia 1.12's compiler does not always survive.
 
-A concurrent read checks out its own pool connections, one at a time. At most
-half the pool's limit of reads run concurrently, so they never take the
-connections that requests running their queries in turn need. Past that limit,
-and inside a transaction or a `with_db_connection` block (whose connection runs
-one statement at a time), `f` finishes before `spawn_read` returns; `fetch` still
-returns its result or throws its exception. One exception: inside a transaction,
-`spawn_read` itself throws a database error from `f`, because PostgreSQL rejects
-the rest of the transaction after one.
+In a [`read_snapshot`](@ref) the reads share the snapshot's connection. Readers ready
+at the same time send their next queries together. The snapshot waits for its readers
+before returning, even on failure. Once the block ends, further queries and new readers
+are refused. A reader must be able to finish without waiting for the snapshot to return.
+
+Outside a connection block, each read checks out its own connections, one at a time.
+At most half the pool's limit of reads run concurrently. Past that limit, and inside
+a read-write [`transaction`](@ref) or a [`with_db_connection`](@ref) block, `f` finishes
+before `spawn_read` returns. In a read-write transaction, `spawn_read` immediately
+throws a database error from `f`. Other errors wait for `fetch`.
 """
 function spawn_read(f::F, ::Type{T}) where {F,T}
-    if !isassigned(DB_CONNECTION)
+    if in_transaction()
+        tx = _TRANSACTION[]
+        @lock tx.lock begin
+            _check_open(tx)
+            if tx.snapshot
+                task = _start_task(f)
+                push!(tx.readers, task)
+                return SpawnedRead{T}(task)
+            end
+        end
+    elseif !isassigned(DB_CONNECTION)
         # Before taking a slot: outside a pool this throws, and the slot would never return.
         limit = pool_limit()
         if Threads.atomic_add!(_CONCURRENT_READS, 1) < limit ÷ 2
-            return SpawnedRead{T}(@async try
-                f()
-            finally
-                Threads.atomic_sub!(_CONCURRENT_READS, 1)
+            return SpawnedRead{T}(_start_task() do
+                try
+                    f()
+                finally
+                    Threads.atomic_sub!(_CONCURRENT_READS, 1)
+                end
             end)
         end
         Threads.atomic_sub!(_CONCURRENT_READS, 1)
     end
-    read = SpawnedRead{T}(@async f())
-    wait(read.task; throw = false)
+    task = _start_task(f)
+    wait(task; throw = false)
     # After a database error PostgreSQL rejects every later statement of the transaction,
     # so report this error now rather than let the caller's next statement fail in its place.
-    if IN_TRANSACTION[] && istaskfailed(read.task)
-        e = read.task.exception
+    if in_transaction() && istaskfailed(task)
+        e = task.exception
         sqlstate(e) === nothing || throw(e)
     end
+    return SpawnedRead{T}(task)
+end
+
+"A read started by [`spawn_queryall`](@ref); `fetch` returns its rows as a `Vector{T}`."
+struct SpawnedRows{T}
+    source::Union{Task,Postgres.BatchResult{Vector{T},Postgres.PostgresStyle}}
+end
+
+"""
+    spawn_queryall(T, sql, params = nothing; retry_on_disconnect = false) -> SpawnedRows{T}
+
+Start a [`queryall`](@ref) without waiting for its rows; `fetch` returns them. Spawn all the
+reads a result needs before you fetch the first, so they share the wait for the database.
+
+Outside a transaction the read runs like any other [`spawn_read`](@ref). In a
+[`transaction`](@ref) or [`read_snapshot`](@ref), queued reads run on the transaction's
+connection in the order they were spawned. Fetching one, running another statement or
+returning normally sends the batch. Only the owning transaction can send it. After
+that, `fetch` decodes buffered rows, even outside the block. If the block throws, it
+drops unsent reads. A database error is thrown by the call that sent the batch and by
+every `fetch` of a read in it.
+"""
+function spawn_queryall(::Type{T}, sql::String, @nospecialize(params=nothing); retry_on_disconnect::Bool=false) where {T}
+    if !in_transaction()
+        read = spawn_read(() -> queryall(T, sql, params; retry_on_disconnect), Vector{T})
+        return SpawnedRows{T}(read.source)
+    end
+    values = _normalize_params(params)
+    tx = _TRANSACTION[]
+    _count_query!()
+    return @lock tx.lock begin
+        _check_open(tx)
+        SpawnedRows{T}(_add_read!(tx, Vector{T}, sql, values))
+    end
+end
+
+"A read started by [`spawn_query`](@ref); `fetch` returns its row as a `T`, or `nothing`."
+struct SpawnedRow{T}
+    rows::SpawnedRows{T}
+end
+
+"""
+    spawn_query(T, sql, params = nothing; retry_on_disconnect = false) -> SpawnedRow{T}
+
+Start a [`query`](@ref) as [`spawn_queryall`](@ref) does: `fetch` returns the row as a `T`,
+or `nothing` when there are no rows.
+"""
+function spawn_query(::Type{T}, sql::String, @nospecialize(params=nothing); retry_on_disconnect::Bool=false) where {T}
+    _check_row_type(T)
+    return SpawnedRow{T}(spawn_queryall(T, sql, params; retry_on_disconnect))
+end
+
+function _fetch_task(task::Task)
+    wait(task; throw = false)
+    # The read's own exception, not a TaskFailedException, decides the error response.
+    istaskfailed(task) && throw(task.exception)
+    return fetch(task)
+end
+
+Base.fetch(read::SpawnedRead{T}) where {T} = _fetch_task(read.source)::T
+
+function Base.fetch(read::SpawnedRows{T}) where {T}
+    source = read.source
+    return source isa Task ? _fetch_task(source)::Vector{T} : _fetch_held(source)
+end
+
+Base.fetch(read::SpawnedRow) = _only_row(fetch(read.rows))
+
+# The caller holds tx.lock when inspecting, extending or sending the current batch.
+function _held_reads(tx::_Transaction)
+    reads = tx.reads
+    return reads === nothing || !isopen(reads) ? nothing : reads
+end
+
+function _add_read!(tx::_Transaction, ::Type{T}, sql::String, params::Vector{Union{String, Missing}}) where {T}
+    reads = _held_reads(tx)
+    reads === nothing && (reads = Postgres.Batch(DB_CONNECTION[]; prepare = true))
+    read = Postgres.queue!(reads, sql, params, T)
+    tx.reads = reads
     return read
 end
 
-"[`queryall`](@ref) as a [`spawn_read`](@ref): `fetch` returns the `Vector{T}`."
-spawn_queryall(::Type{T}, sql::String, params) where {T} =
-    spawn_read(() -> queryall(T, sql, params), Vector{T})
+function _fetch_held(read::Postgres.BatchResult)
+    batch = read.batch
+    gather = @lock batch.conn.lock begin
+        # Decoding a buffered result must not change the current transaction's error.
+        isopen(batch) || return fetch(read)
+        in_transaction() && _TRANSACTION[].lock === batch.conn.lock && _TRANSACTION[].reads === batch ||
+            throw(ArgumentError("only the transaction that queued this read can send it"))
+        !isempty(_TRANSACTION[].readers)
+    end
+    if gather
+        # Give the other readers a turn, then their children. A producer can keep
+        # queuing reads until this fetch returns, so never wait for it to stop.
+        yield()
+        isopen(batch) && yield()
+    end
+    @lock batch.conn.lock begin
+        isopen(batch) && _send_reads!(_TRANSACTION[])
+        return fetch(read)
+    end
+end
 
-function Base.fetch(read::SpawnedRead{T}) where {T}
-    wait(read.task; throw = false)
-    # The read's own exception, not a TaskFailedException, decides the error response.
-    istaskfailed(read.task) && throw(read.task.exception)
-    return fetch(read.task)::T
+function _send_reads!(tx::_Transaction)
+    reads = _held_reads(tx)
+    reads === nothing && return
+    _run_statement(() -> Postgres.run!(reads), tx, reads)
+    return
+end
+
+# Record only newly executed statements. PostgreSQL rejects later statements with
+# 25P02 until a rollback, so keep the cause for all readers of a rejected batch.
+function _run_statement(f::F, tx::_Transaction, batch = nothing) where {F}
+    _count_round_trip!()
+    try
+        result = f()
+        tx.error = nothing
+        return result
+    catch e
+        e isa Postgres.Error || rethrow()
+        cause = tx.error
+        if e.code == "25P02" && cause !== nothing
+            batch === nothing || (batch.error = cause)
+            throw(cause)
+        end
+        tx.error = e
+        rethrow()
+    end
+end
+
+_check_open(tx::_Transaction) =
+    tx.ended && throw(ArgumentError("the transaction this query belongs to has ended"))
+
+# Stop accepting statements before flushing or cancelling the final batch. Never
+# wait on a task while holding the lock it needs to observe the closed scope.
+function _end!(tx::_Transaction, completed::Bool)
+    try
+        @lock tx.lock begin
+            tx.ended = true
+            if completed
+                _send_reads!(tx)
+            else
+                reads = _held_reads(tx)
+                reads === nothing || close(reads)
+            end
+        end
+    finally
+        for task in tx.readers
+            wait(task; throw = false)
+        end
+        _count_round_trip!() # COMMIT or ROLLBACK
+    end
 end
 
 # ── Retry policy ─────────────────────────────────────────────────────────────
-# Servers and connection poolers can silently kill idle connections; the death
-# surfaces on the NEXT use as a TLS read failure / reset / EOF. Checkout catches
-# closed sockets, but a socket can look open and still be dead server-side, so
-# query/queryall/execute retry ONCE on a fresh connection — with idempotency
-# discipline:
-#   • a failure at PREPARE time (wrapped in StatementNotRun) provably ran
-#     nothing — safe to retry any statement, and this is where an idle-killed
-#     connection actually fails (first bytes on the dead socket);
-#   • stale-session errors (pooler dropped prepared statements / bind
-#     mismatches) mean the statement never executed — also safe;
-#   • a connection death DURING execute is ambiguous for writes (the server
-#     may have committed before the link died), so only plain SELECTs retry —
-#     writes fail loudly;
-#   • inside a transaction the connection is pinned: never retry, let the
-#     transaction fail.
-
 "Marker: the failure happened before the statement could possibly run."
 struct StatementNotRun <: Exception
     cause::Exception
@@ -755,43 +1067,34 @@ constructor, can carry the same words after a write ran.
 @noinline function _is_stale_session_error(@nospecialize(e))::Bool
     e isa Postgres.API.Error || return false
     message = e.message
-    # 0A000: a migration changed a cached statement's row shape.
-    # 26000: the session no longer has the prepared statement.
-    return (e.code == "0A000" && occursin("cached plan must not change result type", message)) ||
-           e.code == "26000" ||
-           occursin("unexpected message type: E", message) ||
-           occursin("bind message supplies", message) ||
-           occursin("prepared statement does not exist", message)
+    # An error inside a function can use the same SQLSTATE or text after
+    # side effects. Only accept top-level statement or bind rejections.
+    e.where === nothing || return false
+    return e.code == "26000" ||
+           (e.code == "0A000" && occursin("cached plan must not change result type", message)) ||
+           (e.code == "08P01" && startswith(message, "bind message supplies "))
 end
 
-# Row decoding failed while consuming results — the statement already ran on
-# the server, so this is NOT proof of a never-executed statement. Retrying a
-# write here would double-execute it; only reads may retry.
+# Discard a session after a decoding failure. The server already ran the
+# statement, so decoding failures never justify another execution.
 @noinline function _is_result_decode_error(@nospecialize(e))::Bool
     e isa TypeError && e.expected === String && e.got === nothing && return true
     return occursin("in typeassert, expected String, got a value of type Nothing",
                     _error_message(e))
 end
 
-_is_select(sql::AbstractString) = startswith(uppercase(lstrip(sql)), "SELECT")
+_is_select(sql::AbstractString) = occursin(r"^\s*SELECT\b"i, sql)
 
-function _should_retry(@nospecialize(e), sql::AbstractString)
-    # a pinned connection means we're inside a transaction (or an explicit
-    # with_db_connection block): a retry would re-run on the same dead socket
-    # and re-execute part of a broken transaction — fail loudly instead
+function _should_retry(@nospecialize(e), sql::AbstractString, retry_on_disconnect::Bool=false)
+    # A caller holding the connection would get the same session back.
     isassigned(DB_CONNECTION) && return false
     if e isa StatementNotRun
         return _is_connection_error(e.cause) || _is_stale_session_error(e.cause)
     end
     _is_stale_session_error(e) && return true
-    _is_result_decode_error(e) && return _is_select(sql)
-    # Execute-phase connection deaths (EOF/reset/timeout) are ambiguous for
-    # writes — the server may have committed before the link died, and a
-    # blind retry double-executes (observed as off-by-one capacity counts
-    # under parallel load). Only reads retry; writes fail loudly. The idle
-    # eviction above keeps reaped connections out of circulation, so this
-    # path is rare.
-    return _is_connection_error(e) && _is_select(sql)
+    # A lost reply says nothing about whether execution committed. Even a
+    # SELECT can call a function that writes or advances a sequence.
+    return retry_on_disconnect && _is_select(sql) && _is_connection_error(e)
 end
 
 # ── trim-safe query-parameter normalization ─────────────────────────────────
@@ -919,93 +1222,97 @@ end
 function _execute_once(::Type{T}, sql::String, params::Vector{Union{String, Missing}};
                        forcenew::Bool=false) where {T}
     _count_query!()
+    if in_transaction()
+        tx = _TRANSACTION[]
+        read = @lock tx.lock begin
+            _check_open(tx)
+            if _held_reads(tx) === nothing
+                filter!(task -> !istaskdone(task), tx.readers)
+                isempty(tx.readers) && return _run_statement(() -> execute_prepared(DB_CONNECTION[], sql, params, T), tx)
+            end
+            _add_read!(tx, T, sql, params)
+        end
+        return _fetch_held(read)
+    end
     with_db_connection(; forcenew) do
+        _count_round_trip!()
         return execute_prepared(_get_db_connection(), sql, params, T)
     end
 end
 
-function _query_once(::Type{T}, sql::String, params::Vector{Union{String, Missing}};
-                     forcenew::Bool=false) where {T}
-    # Count decoded rows, since a row constructor can itself throw a "no rows" error.
-    rows = _execute_once(Vector{T}, sql, params; forcenew)
+function _execute(::Type{T}, sql::String, @nospecialize(params), retry_on_disconnect::Bool) where {T}
+    values = _normalize_params(params)
+    try
+        return _execute_once(T, sql, values)
+    catch e
+        _should_retry(e, sql, retry_on_disconnect) || rethrow()
+        return _execute_once(T, sql, values; forcenew=true)
+    end
+end
+
+"""
+    query(T, sql, params = nothing; retry_on_disconnect = false) -> Union{T, Nothing}
+
+Run `sql` with `params` (a tuple or a `Vector{Any}`) and decode its
+row as a `T`, or return `nothing` when there are no rows. More than one row throws an
+`ArgumentError`; use [`queryall`](@ref) for those. `\$1`, `\$2`, ... in `sql`
+are the parameters. `nothing` and `missing` parameters are SQL NULL.
+
+Set `retry_on_disconnect = true` only for a `SELECT` that is safe to run twice.
+If the connection dies during execution, the pool can then retry it once on a
+fresh connection. Calls inside [`with_db_connection`](@ref) or [`transaction`](@ref)
+never retry.
+"""
+function query(::Type{T}, sql::String, @nospecialize(params=nothing); retry_on_disconnect::Bool=false) where {T}
+    _check_row_type(T)
+    return _only_row(_execute(Vector{T}, sql, params, retry_on_disconnect))
+end
+
+_check_row_type(::Type{T}) where {T} =
+    T === Any && throw(ArgumentError("query needs a row type; use execute when you don't need the rows"))
+
+# Counts decoded rows, since a row constructor can itself throw a "no rows" error.
+function _only_row(rows::Vector)
     length(rows) > 1 && throw(ArgumentError(
         "query returned $(length(rows)) rows; use queryall for more than one"))
     return isempty(rows) ? nothing : rows[1]
 end
 
 """
-    query(T, sql, params = nothing) -> Union{T, Nothing}
+    queryall(T, sql, params = nothing; retry_on_disconnect = false) -> Vector{T}
 
-Run `sql` with `params` (a tuple or a `Vector{Any}`) and decode its
-row as a `T`, or return `nothing` when there are no rows. More than one row throws an
-`ArgumentError`; use [`queryall`](@ref) for those. `\$1`, `\$2`, ... in `sql`
-are the parameters. `nothing` and `missing` parameters are SQL NULL.
+Run `sql` with the same parameters and retry policy as [`query`](@ref) and decode every row as a `T`.
 """
-function query(::Type{T}, sql::String, @nospecialize(params=nothing)) where {T}
-    T === Any && throw(ArgumentError("query needs a row type; use execute when you don't need the rows"))
-    params = _normalize_params(params)
-    try
-        return _query_once(T, sql, params)
-    catch e
-        _should_retry(e, sql) || rethrow()
-        return _query_once(T, sql, params; forcenew=true)
-    end
+function queryall(::Type{T}, sql::String, @nospecialize(params=nothing); retry_on_disconnect::Bool=false) where {T}
+    return _execute(Vector{T}, sql, params, retry_on_disconnect)
 end
 
-"""
-    queryall(T, sql, params = nothing) -> Vector{T}
-
-Run `sql` with `params`, like [`query`](@ref), and decode every row as a `T`.
-"""
-function queryall(::Type{T}, sql::String, @nospecialize(params=nothing)) where {T}
-    params = _normalize_params(params)
+# Prepare `sql` on `conn` in a round trip of its own, so that a failure proves the
+# statement did not run and the retry policy may run any statement again.
+@noinline function _prepare_first(conn::PgConnection, sql::String)
     try
-        return _execute_once(Vector{T}, sql, params)
+        DBInterface.prepare(conn, sql)
     catch e
-        _should_retry(e, sql) || rethrow()
-        return _execute_once(Vector{T}, sql, params; forcenew=true)
-    end
-end
-
-# Look up or prepare the statement for `sql` on `conn`. Kept out of line: it is the
-# same for every result type `execute_prepared` is compiled for.
-@noinline function _prepare(conn::PgConnection, sql::String)
-    return try
-        # assert the concrete statement type: prepare's return otherwise widens
-        # under --trim, making the caller's execute call dynamic
-        DBInterface.prepare(conn, sql)::PgStatement
-    catch e
-        # nothing has executed yet — mark it so the retry policy knows
-        # this failure is safe to retry for ANY statement
         e isa Exception ? throw(StatementNotRun(e)) : rethrow()
     end
+    return
 end
 
-# prepare + execute + close! is THREE network round trips per query; over a
-# WAN link to a hosted database that dominates every request. The driver's
-# DBInterface.prepare is itself a per-connection statement cache
-# (conn.statements: repeat calls are a dict hit, LRU-bounded by
-# statement_cache_maxsize, re-prepared transparently after a reconnect), so
-# the steady state is ONE round trip per query. Statements are session-scoped
-# server-side and die with the connection, as does the driver's cache.
+# A new SELECT and any statement inside a transaction can prepare and run
+# in one round trip. For other statements, a separate prepare on a cache
+# miss lets us safely replace a dead idle connection before sending Execute.
 function execute_prepared(conn::PgConnection, sql::String, params, ::Type{T}) where {T}
-    stmt = _prepare(conn, sql)
-    return DBInterface.execute(stmt, params, T)
+    in_transaction() || _is_select(sql) || _prepare_first(conn, sql)
+    return DBInterface.execute(conn, sql, params, T; prepare = true)
 end
 
 """
-    execute(sql, params = nothing)
+    execute(sql, params = nothing; retry_on_disconnect = false)
 
-Run `sql` with `params`, like [`query`](@ref), for statements whose rows you do not need.
+Run `sql` with the same parameters and retry policy as [`query`](@ref) when you do not need the rows.
 """
-function execute(sql::String, @nospecialize(params=nothing))
-    params = _normalize_params(params)
-    try
-        return _execute_once(Any, sql, params)
-    catch e
-        _should_retry(e, sql) || rethrow()
-        return _execute_once(Any, sql, params; forcenew=true)
-    end
+function execute(sql::String, @nospecialize(params=nothing); retry_on_disconnect::Bool=false)
+    return _execute(Any, sql, params, retry_on_disconnect)
 end
 
 end # module ScopedPostgres
