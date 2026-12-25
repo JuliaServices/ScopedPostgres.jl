@@ -1,5 +1,5 @@
 # Compiled with `juliac` in CI to check that the pool, typed queries, transactions and
-# their `after_commit` functions, snapshots, concurrent reads, schema invalidation, and the
+# their `after_commit` functions, snapshots, spawned reads, schema invalidation, and the
 # retry and error paths stay trim-safe, then run against the CI database (PGHOST, PGPORT,
 # PGUSER, PGPASSWORD, PGDATABASE).
 using ScopedPostgres
@@ -48,6 +48,19 @@ function run_checks()::Bool
     spawned = ScopedPostgres.spawn_queryall(Item, "SELECT id, name, size FROM trim_items", nothing;
         retry_on_disconnect = true)
     ok &= check("spawn_queryall", length(fetch(spawned)) == 2)
+    ok &= check("reads spawned in a snapshot", ScopedPostgres.read_snapshot() do
+        items = ScopedPostgres.spawn_queryall(Item, "SELECT id, name, size FROM trim_items")
+        bravo = ScopedPostgres.spawn_query(Item, "SELECT id, name, size FROM trim_items WHERE id = \$1", ("b",))
+        none = ScopedPostgres.spawn_query(Item, "SELECT id, name, size FROM trim_items WHERE id = \$1", ("z",))
+        sizes = ScopedPostgres.spawn_read(Vector{Int}) do
+            named = ScopedPostgres.queryall(Item, "SELECT id, name, size FROM trim_items WHERE size IS NOT NULL")
+            ids = String[item.id for item in named]
+            Int[row.n for row in ScopedPostgres.queryall(@NamedTuple{n::Int},
+                "SELECT size AS n FROM trim_items WHERE id = ANY(\$1)", (ids,))]
+        end
+        ScopedPostgres.query(@NamedTuple{n::Int}, "SELECT 1 AS n") == (n = 1,) && length(fetch(items)) == 2 &&
+            fetch(bravo) == (id = "b", name = "Bravo", size = nothing) && fetch(none) === nothing && fetch(sizes) == [3]
+    end)
     code = try
         ScopedPostgres.execute("INSERT INTO trim_items VALUES ('a', 'Again', NULL)")
         nothing
@@ -56,11 +69,11 @@ function run_checks()::Bool
         ScopedPostgres.sqlstate(e)
     end
     ok &= check("sqlstate", code == "23505")
-    count = ScopedPostgres.with_query_counter() do
+    counts = ScopedPostgres.with_query_counter() do
         ScopedPostgres.query(@NamedTuple{n::Int}, "SELECT 1 AS n")
-        ScopedPostgres.query_count()
+        (ScopedPostgres.query_count(), ScopedPostgres.round_trip_count())
     end
-    ok &= check("query counter", count == 1)
+    ok &= check("query counter", counts == (1, 1))
     retired = ScopedPostgres.invalidate_schema!(get(ENV, "PGDATABASE", "postgres"))
     ok &= check("invalidate_schema!", retired.pools == 1 &&
         ScopedPostgres.query(@NamedTuple{n::Int}, "SELECT 1 AS n") == (n = 1,))
@@ -72,9 +85,15 @@ end
 
 function (@main)(args::Vector{String})::Cint
     port = something(tryparse(Int, get(ENV, "PGPORT", "5432")), 5432)
-    ok = ScopedPostgres.with_db_pool(run_checks, get(ENV, "PGHOST", "localhost"), get(ENV, "PGUSER", "postgres"),
-        get(ENV, "PGPASSWORD", ""), get(ENV, "PGDATABASE", "postgres"), port; limit = 4, lock_timeout_ms = 2345,
-        connect_timeout_seconds = 10, read_timeout_seconds = 60)
+    ok = try
+        ScopedPostgres.with_db_pool(run_checks, get(ENV, "PGHOST", "localhost"), get(ENV, "PGUSER", "postgres"),
+            get(ENV, "PGPASSWORD", ""), get(ENV, "PGDATABASE", "postgres"), port; limit = 4, lock_timeout_ms = 2345,
+            connect_timeout_seconds = 10, read_timeout_seconds = 60)
+    catch e
+        # A trimmed program cannot print an exception that nobody catches.
+        println(Core.stdout, "FAIL ", ScopedPostgres.error_brief(e))
+        false
+    end
     println(Core.stdout, ok ? "all checks passed" : "some checks failed")
     return ok ? Cint(0) : Cint(1)
 end
