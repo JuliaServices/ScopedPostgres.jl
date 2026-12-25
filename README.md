@@ -18,8 +18,8 @@ it, and give it back. No connection object is passed around.
 - The pool retries a statement once on a fresh connection when preparation loses
   the connection or the server rejects a stale prepared statement. Retrying after
   a lost reply is opt-in.
-- Concurrent reads (`spawn_read`) that overlap their round trips without taking every
-  connection.
+- Reads that don't wait for each other: `spawn_query` and `spawn_queryall` run side by
+  side on a few connections, or go out in one round trip inside a transaction or snapshot.
 - A statement counter, for tests that pin how many queries a request makes.
 - Written to compile with `juliac --trim`. CI builds a trimmed program and runs it.
 
@@ -33,9 +33,7 @@ Pkg.add(url = "https://github.com/JuliaServices/ScopedPostgres.jl")
 When installing from Git on Julia 1.12, add the Postgres.jl revision listed in
 [`Project.toml`](Project.toml) to your environment first. On upgrade, check that
 your manifest also picked up the new driver revision. Older Postgres.jl builds
-can have the same version number and lack `read_timeout`. With those builds,
-the pool still accepts the default `read_timeout_seconds = 0` and rejects a
-positive limit at pool creation.
+can have the same version number and lack `Postgres.Batch`, which this package needs.
 
 ## Example
 
@@ -69,8 +67,40 @@ Parameters are a tuple or a `Vector{Any}` of `String`, `Int`,
 `ArgumentError`.
 
 A task started inside `with_db_connection` or `transaction` inherits its connection.
-Finish it before the block ends. `spawn_read` inside one of those blocks runs its read
-before returning for this reason.
+Finish it before the block ends.
+
+## Several reads at once
+
+`spawn_query` and `spawn_queryall` start a read without waiting for it, and `fetch` returns
+its rows. Spawn every read a result needs before you fetch the first:
+
+```julia
+ScopedPostgres.read_snapshot() do
+    item = ScopedPostgres.spawn_query(Item, "SELECT id, name, size FROM items WHERE id = \$1", ("a",))
+    others = ScopedPostgres.spawn_queryall(Item, "SELECT id, name, size FROM items WHERE id <> \$1", ("a",))
+    (item = fetch(item), others = fetch(others))
+end
+```
+
+In a `transaction` or `read_snapshot` the reads are held back and go out in one round trip
+as soon as one is fetched, another statement runs, or the block ends. They run in the order
+they were spawned. A database error in one of them ends the transaction, so the statement or
+`fetch` that sent them throws it. Outside a transaction each read runs on a connection of its
+own, at the same time as the others, up to half the pool's limit.
+
+`spawn_read(f, T)` starts any function that reads and returns a `T`. In a `read_snapshot`,
+each round trip carries the next query of every function that waits for one, so ten functions
+with two queries each take two trips instead of twenty:
+
+```julia
+ScopedPostgres.read_snapshot() do
+    item = ScopedPostgres.spawn_read(() -> load_item(id), ItemPage)
+    related = ScopedPostgres.spawn_read(() -> load_related(id), Vector{Item})
+    (item = fetch(item), related = fetch(related))
+end
+```
+
+In a `transaction`, which may write, `spawn_read` runs the function before it returns.
 
 ## After a commit
 
@@ -161,7 +191,9 @@ including while the pool configures the session. Each new chunk resets the wait.
 
 A long query can be silent until it finishes. For example, pair
 `statement_timeout_ms = 30_000` with `read_timeout_seconds = 40` to give the
-server time to report cancellation. If the reply never arrives, the driver closes
+server time to report cancellation. Reads that go out in one round trip can stay
+silent until the last one finishes, so they share one `read_timeout_seconds` while each
+has its own `statement_timeout_ms`. If the reply never arrives, the driver closes
 the connection and reports SQLSTATE `08006`. A write may already have committed.
 Check its outcome before repeating it. See [Retries](#retries).
 

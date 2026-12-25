@@ -200,11 +200,11 @@ end
         release = Channel{Nothing}(2)
         held = [SP.spawn_read(() -> (take!(release); 1), Int) for _ in 1:2]
         third = SP.spawn_read(() -> 3, Int)
-        @test istaskdone(third.task)
-        @test !any(read -> istaskdone(read.task), held)
+        @test istaskdone(third.source)
+        @test !any(read -> istaskdone(read.source), held)
         # A read that runs before spawn_read returns still throws from fetch, not from spawn_read.
         failed = SP.spawn_read(() -> throw(ArgumentError("bad id")), Int)
-        @test istaskdone(failed.task)
+        @test istaskdone(failed.source)
         @test_throws ArgumentError("bad id") fetch(failed)
         foreach(_ -> put!(release, nothing), 1:2)
         @test sum(fetch, held) + fetch(third) == 5
@@ -215,7 +215,7 @@ end
     end
     SP.with_db_pool("localhost", "user", "password", "database"; limit = 4) do
         read = SP.spawn_read(() -> (sleep(0.05); 1), Int)
-        @test !istaskdone(read.task)
+        @test !istaskdone(read.source)
         @test fetch(read) == 1
     end
 end
@@ -346,11 +346,217 @@ else
                     e
                 end
                 @test SP.sqlstate(err) == "22P02"
+                # Later statements throw the error that ended the transaction, not PostgreSQL's
+                # "current transaction is aborted", until a rollback to a savepoint.
+                SP.transaction() do
+                    run(sql) = SP.sqlstate(try SP.execute(sql) catch e; e end)
+                    SP.execute("SAVEPOINT s")
+                    @test run("SELECT 1 / 0") == "22012"
+                    @test run("SELECT 1") == "22012"
+                    SP.execute("ROLLBACK TO SAVEPOINT s")
+                    @test SP.query(@NamedTuple{n::Int}, "SELECT 1 AS n").n == 1
+                    @test_throws Postgres.Error Postgres.DBInterface.execute(SP.current_connection(), "SELECT 'x'::int")
+                    @test run("SELECT 1") == "25P02" # the pool did not see what went wrong
+                    SP.execute("ROLLBACK TO SAVEPOINT s")
+                end
                 # Other errors still wait for fetch.
                 SP.transaction() do
                     read = SP.spawn_read(() -> throw(ArgumentError("bad id")), Int)
                     @test SP.query(@NamedTuple{n::Int}, "SELECT 1 AS n").n == 1
                     @test_throws ArgumentError("bad id") fetch(read)
+                end
+            end
+
+            @testset "reads spawned in a transaction" begin
+                N = @NamedTuple{n::Int}
+                count_sql = "SELECT count(*)::int AS n FROM scopedpostgres_items"
+                total = SP.query(N, count_sql).n
+                sent_with(read) = read isa SP.SpawnedRow ? read.rows.source.batch : read.source.batch
+                SP.read_snapshot() do
+                    items = SP.spawn_queryall(Item, "SELECT id, name, size FROM scopedpostgres_items ORDER BY id")
+                    none = SP.spawn_query(Item, "SELECT id, name, size FROM scopedpostgres_items WHERE id = \$1", ("z",))
+                    one = SP.spawn_query(N, "SELECT 1 AS n")
+                    # Held back until something needs an answer, then sent in one round trip.
+                    batch = sent_with(items)
+                    @test isopen(batch)
+                    @test SP.query(N, "SELECT 2 AS n") == (n = 2,)
+                    @test !isopen(batch)
+                    @test sent_with(none) === sent_with(one) === batch
+                    @test length(batch.statements) == 4
+                    @test length(@inferred(fetch(items))) == total
+                    @test first(fetch(items)) == (id = "a", name = "Alpha", size = 3)
+                    @test fetch(none) === nothing
+                    @test fetch(one) == (n = 1,)
+                    later = SP.spawn_query(N, "SELECT 3 AS n")
+                    @test isopen(sent_with(later))
+                    @test fetch(later) == (n = 3,)
+                    @test_throws ArgumentError fetch(SP.spawn_query(N, "SELECT generate_series(1, 2) AS n"))
+                    tasks = [@async(SP.spawn_query(N, "SELECT \$1::int AS n", (i,))) for i in 1:5]
+                    @test [fetch(fetch(task)).n for task in tasks] == 1:5
+                end
+                # A read keeps its place among the transaction's other statements.
+                SP.transaction() do
+                    before = SP.spawn_query(N, count_sql)
+                    SP.execute("INSERT INTO scopedpostgres_items (id, name) VALUES ('e', 'Echo')")
+                    between = SP.spawn_query(N, count_sql)
+                    Postgres.DBInterface.execute(SP.current_connection(), "DELETE FROM scopedpostgres_items WHERE id = 'e'")
+                    after = SP.spawn_query(N, count_sql)
+                    @test [fetch(read).n for read in (before, between, after)] == [total, total + 1, total]
+                end
+                # Whatever sends the reads throws the first database error, and so does each fetch.
+                err = try
+                    SP.transaction() do
+                        bad = SP.spawn_query(N, "SELECT 'x'::int AS n")
+                        good = SP.spawn_query(N, "SELECT 1 AS n")
+                        for run in (() -> SP.query(N, "SELECT 2 AS n"), () -> fetch(bad), () -> fetch(good))
+                            @test SP.sqlstate(try run() catch e; e end) == "22P02"
+                        end
+                        fetch(good)
+                    end
+                catch e
+                    e
+                end
+                @test SP.sqlstate(err) == "22P02"
+                # A read that nobody fetches still runs before the commit.
+                err = try
+                    SP.transaction() do
+                        SP.execute("INSERT INTO scopedpostgres_items (id, name) VALUES ('e', 'Echo')")
+                        SP.spawn_query(N, "SELECT 1 / 0 AS n")
+                    end
+                catch e
+                    e
+                end
+                @test SP.sqlstate(err) == "22012"
+                @test SP.query(N, count_sql).n == total
+                @test fetch(SP.transaction(() -> SP.spawn_query(N, count_sql))).n == total
+                # Nobody can send one on a connection that the transaction has given back.
+                held = Ref{SP.SpawnedRow{N}}()
+                @test_throws ErrorException("roll it back") SP.transaction() do
+                    held[] = SP.spawn_query(N, "SELECT 1 AS n")
+                    error("roll it back")
+                end
+                @test_throws Postgres.PostgresInterfaceError fetch(held[])
+                # Each read counts as a statement. BEGIN, the reads together, COMMIT: three round trips.
+                SP.with_query_counter() do
+                    SP.read_snapshot() do
+                        SP.spawn_query(N, "SELECT 1 AS n")
+                        SP.query(N, "SELECT 2 AS n")
+                    end
+                    @test (SP.query_count(), SP.round_trip_count()) == (2, 3)
+                    # The same with a statement of its own first, and reads that nobody fetches.
+                    SP.transaction() do
+                        SP.query(N, "SELECT 1 AS n")
+                        SP.spawn_query(N, "SELECT 2 AS n")
+                        SP.spawn_query(N, "SELECT 3 AS n")
+                    end
+                    @test (SP.query_count(), SP.round_trip_count()) == (5, 7)
+                end
+                # Outside a transaction a read runs on its own.
+                @test fetch(SP.spawn_query(N, "SELECT 1 AS n")) == (n = 1,)
+                SP.with_db_connection() do
+                    @test istaskdone(SP.spawn_queryall(N, "SELECT 1 AS n").source)
+                end
+            end
+
+            @testset "reads spawned in a snapshot" begin
+                N = @NamedTuple{n::Int}
+                # Runs `f` in a snapshot. Returns its result and how many queries each round trip carried.
+                function snapshot(f)
+                    trips = []
+                    ask(n) = begin
+                        row = SP.query(N, "SELECT \$1::int AS n", (n,))
+                        # Whoever sent a batch comes here first, before anybody starts the next one.
+                        batch = SP._TRANSACTION[].reads
+                        batch === nothing || batch in trips || push!(trips, batch)
+                        row.n
+                    end
+                    result = SP.with_query_counter() do
+                        value = SP.read_snapshot(() -> f(ask))
+                        @test SP.round_trip_count() == length(trips) + 2 # BEGIN and COMMIT
+                        value
+                    end
+                    return result, [length(batch.statements) for batch in trips]
+                end
+                twice(ask, n) = ask(ask(n) + 1)
+
+                # Each trip takes the next query of everyone who waits for one, the caller included.
+                result, trips = snapshot() do ask
+                    reads = [SP.spawn_read(() -> twice(ask, 10i), Int) for i in 1:3]
+                    held = SP.spawn_query(N, "SELECT 7 AS n")
+                    own = ask(5)
+                    [own, fetch(held).n, map(fetch, reads)...]
+                end
+                @test result == [5, 7, 11, 21, 31]
+                @test trips == [5, 3]
+                # Fetching a held read takes the others along too, and reads can spawn reads.
+                result, trips = snapshot() do ask
+                    outer = SP.spawn_read(Int) do
+                        inner = SP.spawn_read(() -> twice(ask, 1), Int)
+                        ask(3) + fetch(inner)
+                    end
+                    held = SP.spawn_query(N, "SELECT 7 AS n")
+                    fetch(held).n + fetch(outer)
+                end
+                @test result == 7 + 3 + 2
+                @test trips == [3, 1]
+
+                # An error that is not the database's belongs to its own read.
+                SP.read_snapshot() do
+                    bad = SP.spawn_read(() -> throw(ArgumentError("bad id")), Int)
+                    good = SP.spawn_read(() -> SP.query(N, "SELECT 1 AS n").n, Int)
+                    @test_throws ArgumentError("bad id") fetch(bad)
+                    @test fetch(good) == 1
+                end
+                # A database error ends the snapshot. Reads that come later get that error, and
+                # not "current transaction is aborted".
+                SP.with_db_connection() do
+                    failed = Base.Event()
+                    try
+                        SP.read_snapshot() do
+                            bad = SP.spawn_read(() -> SP.query(N, "SELECT 1 / 0 AS n").n, Int)
+                            late = SP.spawn_read(() -> (wait(failed); SP.query(N, "SELECT 1 AS n").n), Int)
+                            @test SP.sqlstate(try fetch(bad) catch e; e end) == "22012"
+                            notify(failed)
+                            @test SP.sqlstate(try fetch(late) catch e; e end) == "22012"
+                            @test SP.sqlstate(try SP.query(N, "SELECT 1 AS n") catch e; e end) == "22012"
+                            error("give up")
+                        end
+                    catch e
+                        @test e == ErrorException("give up")
+                    end
+                    # The same connection works again after the rollback.
+                    @test SP.query(N, "SELECT 1 AS n").n == 1
+                end
+
+                # When the block ends, a read that is not done stops at its next query, and the
+                # connection is given back after that.
+                steps = Int[]
+                abandoned = Ref{Any}()
+                @test_throws ErrorException("not found") SP.read_snapshot() do
+                    abandoned[] = SP.spawn_read(Int) do
+                        for n in 1:3
+                            SP.query(N, "SELECT 1 AS n, pg_sleep(0.05)::text AS slept")
+                            push!(steps, n)
+                        end
+                        0
+                    end
+                    SP.query(N, "SELECT 1 AS n")
+                    error("not found")
+                end
+                @test istaskdone(abandoned[].source)
+                # Its next query was refused, or dropped before it was sent.
+                @test (try fetch(abandoned[]) catch e; e end) isa Union{ArgumentError,Postgres.PostgresInterfaceError}
+                @test steps == [1]
+                stray = SP.read_snapshot(() -> @async (sleep(0.05); SP.spawn_read(() -> 1, Int)))
+                @test_throws TaskFailedException wait(stray)
+
+                # In a transaction, which may write, a read is done before spawn_read returns.
+                SP.transaction() do
+                    for run in (f -> f(), f -> SP.read_snapshot(f))
+                        read = run(() -> SP.spawn_read(() -> SP.query(N, "SELECT 1 AS n").n, Int))
+                        @test istaskdone(read.source)
+                        @test fetch(read) == 1
+                    end
                 end
             end
 
@@ -625,10 +831,10 @@ else
                     SP.query(@NamedTuple{n::Int}, "SELECT 1 AS n")
                     SP.queryall(@NamedTuple{n::Int}, "SELECT 1 AS n")
                     SP.execute("SELECT 1")
-                    SP.query_count()
+                    (SP.query_count(), SP.round_trip_count())
                 end
-                @test n == 3
-                @test SP.query_count() == 0
+                @test n == (3, 3)
+                @test (SP.query_count(), SP.round_trip_count()) == (0, 0)
             end
 
             @testset "connection settings" begin
