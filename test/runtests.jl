@@ -183,6 +183,14 @@ end
     @test SP.sqlstate(SP.StatementNotRun(_pg_error("42P01", "relation \"nope\" does not exist"))) == "42P01"
 end
 
+@testset "after_commit without a transaction" begin
+    ran = String[]
+    @test SP.after_commit(() -> push!(ran, "at once")) === nothing
+    SP.transaction(() -> SP.after_commit(() -> push!(ran, "mocked")); mock = true)
+    @test ran == ["at once", "mocked"]
+    @test_logs (:error, "a function given to after_commit failed") SP.after_commit(() -> error("no mail server"))
+end
+
 @testset "spawned reads" begin
     SP.with_db_pool("localhost", "user", "password", "database"; limit = 4) do
         @test fetch(SP.spawn_read(() -> 6 * 7, Int)) == 42
@@ -350,7 +358,7 @@ else
                 count_items() = SP.query(@NamedTuple{n::Int}, "SELECT count(*)::int AS n FROM scopedpostgres_items").n
                 before = count_items()
                 ran = String[]
-                result = SP.transaction() do
+                function insert_item()
                     SP.execute("INSERT INTO scopedpostgres_items (id, name) VALUES ('d', 'Delta')")
                     SP.after_commit(() -> push!(ran, "first, $(SP.in_transaction()), $(count_items() - before)"))
                     # A nested transaction joins the outer one, and so do its functions.
@@ -358,7 +366,7 @@ else
                     @test isempty(ran)
                     "the block's value"
                 end
-                @test result == "the block's value"
+                @test (@inferred SP.transaction(insert_item)) == "the block's value"
                 @test ran == ["first, false, 1", "second"]
 
                 # A task started there does not inherit the transaction or its connection.
@@ -405,13 +413,52 @@ else
                 end
                 @test ran == ["inner", "outer"]
 
-                # Without a transaction, a function runs at once.
-                empty!(ran)
-                SP.after_commit(() -> push!(ran, "at once"))
-                SP.transaction(() -> SP.after_commit(() -> push!(ran, "mocked")); mock = true)
-                @test ran == ["at once", "mocked"]
-                @test_logs (:error, "a function given to after_commit failed") SP.after_commit(() -> error("no mail server"))
                 SP.execute("DELETE FROM scopedpostgres_items WHERE id = 'd'")
+            end
+
+            @testset "after_commit from child tasks" begin
+                ran = Int[]
+                late = SP.read_snapshot() do
+                    @sync for i in 1:32
+                        Threads.@spawn SP.after_commit(() -> push!(ran, i))
+                    end
+                    @test isempty(ran)
+                    # A task inherits its scope when created, even if it starts later.
+                    Task(() -> SP.after_commit(() -> push!(ran, 0)))
+                end
+                @test sort(ran) == 1:32
+                wait(schedule(late); throw = false)
+                @test late.exception isa ArgumentError
+            end
+
+            @testset "after_commit on a held connection" begin
+                SP.with_db_connection() do
+                    conn = SP.current_connection()
+                    ran = Bool[]
+                    register() = SP.after_commit(() -> push!(ran, SP.current_connection() === conn))
+                    # Releasing a savepoint inside someone else's transaction isn't a commit.
+                    DBInterface.execute(conn, "BEGIN")
+                    try
+                        @test_throws ArgumentError register()
+                        @test_throws ArgumentError SP.transaction(register)
+                    finally
+                        DBInterface.execute(conn, "ROLLBACK")
+                    end
+                    @test_throws ArgumentError DBInterface.transaction(() -> SP.transaction(register), conn)
+                    @test_throws ArgumentError SP.transaction() do
+                        register()
+                        DBInterface.execute(conn, "ROLLBACK")
+                    end
+                    @test isempty(ran)
+                    SP.transaction(register)
+                    @test ran == [true]
+                end
+                ran = Ref(false)
+                @test_throws ArgumentError SP.transaction() do
+                    SP.after_commit(() -> ran[] = true)
+                    Postgres.start_transaction(SP.current_connection())
+                end
+                @test !ran[]
             end
 
             @testset "one row or none" begin
@@ -621,6 +668,23 @@ else
                             session()
                         end != replacement
                         @test runs[] == 1
+
+                        # The server receives COMMIT but its reply never reaches the client.
+                        # Neither the write nor the callback may be replayed.
+                        sent = Ref(false)
+                        err = try
+                            SP.transaction() do
+                                SP.execute("INSERT INTO scopedpostgres_items (id, name) VALUES (md5(random()::text), 'Lost commit')")
+                                SP.after_commit(() -> sent[] = true)
+                                silence!()
+                            end
+                        catch e
+                            e
+                        end
+                        @test SP.sqlstate(err) == "08006"
+                        @test !sent[]
+                        @test SP.query(@NamedTuple{n::Int},
+                            "SELECT count(*) AS n FROM scopedpostgres_items WHERE name = 'Lost commit'").n == 1
 
                         # Cache the INSERT so the reply we lose is for execution, not preparation.
                         insert = "INSERT INTO scopedpostgres_items (id, name) VALUES (md5(random()::text), \$1)"

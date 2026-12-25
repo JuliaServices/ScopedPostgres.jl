@@ -68,10 +68,24 @@ Parameters are a tuple or a `Vector{Any}` of `String`, `Int`,
 `String`, `Int`, or `Float64`, and `nothing` or `missing` for NULL. Other types throw an
 `ArgumentError`.
 
-A task started inside `with_db_connection` or `transaction` inherits its connection;
-finish it before the block ends. `spawn_read` inside one of those blocks runs its read
-before returning for this reason. A task that should outlive a transaction, such as one
-that sends an email, belongs in `after_commit`.
+A task started inside `with_db_connection` or `transaction` inherits its connection.
+Finish it before the block ends. `spawn_read` inside one of those blocks runs its read
+before returning for this reason.
+
+## After a commit
+
+`ScopedPostgres.after_commit(f)` runs `f()` after PostgreSQL confirms the outermost
+`transaction` or `read_snapshot` committed, before the call returns. Callbacks run in
+registration order. Outside a transaction, `f()` runs immediately. In both cases a
+callback failure is logged and later callbacks still run.
+
+Start a task in the callback if it should outlive the transaction. An enclosing
+`with_db_connection` still holds its connection, so finish the task before that block
+ends. Registering from a task after its transaction block ends throws `ArgumentError`.
+
+If the commit reply is lost, the write may be saved but the callback won't run.
+For work that must survive a disconnect or a crash, record it in the transaction
+and use the callback to wake a worker that also checks for pending work.
 
 ## Retries
 
@@ -108,8 +122,9 @@ when its final clause is a `SELECT`. A pinned connection (`with_db_connection`,
   default), while Postgres.jl decodes a `timestamptz` to UTC. With another `time_zone`,
   pass instants as text with an offset.
 - `read_snapshot` inside a `transaction` runs in that transaction, at its isolation level.
-- `after_commit` follows the whole transaction. A function given to it still runs when the
-  statements before it were undone with `ROLLBACK TO SAVEPOINT`.
+- Let ScopedPostgres open and finish the outer transaction. `after_commit` throws
+  `ArgumentError` if raw SQL or the driver owns it. Rolling back to a savepoint
+  leaves registered callbacks in place.
 - After `invalidate_schema!`, and while a broken connection is closing, the pool can have
   a few more than `limit` sessions open for a moment.
 
