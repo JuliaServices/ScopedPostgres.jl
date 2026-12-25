@@ -783,9 +783,9 @@ function read_snapshot(f::F; mock::Bool=false) where {F}
     return _run_transaction(f, true)
 end
 
-"A read started by [`spawn_read`](@ref) or [`spawn_queryall`](@ref); `fetch` returns its `T` result."
+"A read started by [`spawn_read`](@ref); `fetch` returns its `T` result."
 struct SpawnedRead{T}
-    source::Union{Task,Postgres.BatchResult{T,Postgres.PostgresStyle}}
+    task::Task
 end
 
 "Reads `spawn_read` is running concurrently, across all requests."
@@ -856,8 +856,13 @@ function spawn_read(f::F, ::Type{T}) where {F,T}
     return SpawnedRead{T}(task)
 end
 
+"A read started by [`spawn_queryall`](@ref); `fetch` returns its rows as a `Vector{T}`."
+struct SpawnedRows{T}
+    source::Union{SpawnedRead{Vector{T}},Postgres.BatchResult{Vector{T},Postgres.PostgresStyle}}
+end
+
 """
-    spawn_queryall(T, sql, params = nothing; retry_on_disconnect = false) -> SpawnedRead{Vector{T}}
+    spawn_queryall(T, sql, params = nothing; retry_on_disconnect = false) -> SpawnedRows{T}
 
 Start a [`queryall`](@ref) without waiting for its rows; `fetch` returns them. Spawn all the
 reads a result needs before you fetch the first, so they share the wait for the database.
@@ -871,19 +876,20 @@ drops unsent reads. A database error is thrown by the call that sent the batch a
 every `fetch` of a read in it.
 """
 function spawn_queryall(::Type{T}, sql::String, @nospecialize(params=nothing); retry_on_disconnect::Bool=false) where {T}
-    in_transaction() || return spawn_read(() -> queryall(T, sql, params; retry_on_disconnect), Vector{T})
+    in_transaction() ||
+        return SpawnedRows{T}(spawn_read(() -> queryall(T, sql, params; retry_on_disconnect), Vector{T}))
     values = _normalize_params(params)
     tx = _TRANSACTION[]
     _count_query!()
     return @lock tx.lock begin
         _check_open(tx)
-        SpawnedRead{Vector{T}}(_add_read!(tx, Vector{T}, sql, values))
+        SpawnedRows{T}(_add_read!(tx, Vector{T}, sql, values))
     end
 end
 
 "A read started by [`spawn_query`](@ref); `fetch` returns its row as a `T`, or `nothing`."
 struct SpawnedRow{T}
-    rows::SpawnedRead{Vector{T}}
+    rows::SpawnedRows{T}
 end
 
 """
@@ -898,12 +904,16 @@ function spawn_query(::Type{T}, sql::String, @nospecialize(params=nothing); retr
 end
 
 function Base.fetch(read::SpawnedRead{T}) where {T}
-    source = read.source
-    source isa Task || return _fetch_held(source)
-    wait(source; throw = false)
+    task = read.task
+    wait(task; throw = false)
     # The read's own exception, not a TaskFailedException, decides the error response.
-    istaskfailed(source) && throw(source.exception)
-    return fetch(source)::T
+    istaskfailed(task) && throw(task.exception)
+    return fetch(task)::T
+end
+
+function Base.fetch(read::SpawnedRows)
+    source = read.source
+    return source isa SpawnedRead ? fetch(source) : _fetch_held(source)
 end
 
 Base.fetch(read::SpawnedRow) = _only_row(fetch(read.rows))
