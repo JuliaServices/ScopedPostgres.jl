@@ -67,11 +67,14 @@ function run_checks()::Bool
         ScopedPostgres.query(@NamedTuple{n::Int}, "SELECT 1 AS n") == (n = 1,) && length(fetch(items)) == 2 &&
             fetch(bravo) == (id = "b", name = "Bravo", size = nothing) && fetch(none) === nothing && fetch(sizes) == [3]
     end)
-    page = ScopedPostgres.spawn_read(Page) do
+    reader = ScopedPostgres.spawn_read(Page) do
         items = ScopedPostgres.queryall(Item, "SELECT id, name, size FROM trim_items ORDER BY id")
         Page(items, Dict{String,Int}(item.id => something(item.size, 0) for item in items))
     end
-    ok &= check("spawn_read of a struct", length(fetch(page).items) == 2 && fetch(page).sizes == Dict("a" => 3, "b" => 0))
+    page = fetch(reader)
+    ok &= check("spawn_read of a struct", length(page.items) == 2 && page.sizes == Dict("a" => 3, "b" => 0))
+    pages = ScopedPostgres.spawn_read(() -> [page], Vector{Page})
+    ok &= check("spawn_read of a vector of structs", only(fetch(pages)) === page)
     code = try
         ScopedPostgres.execute("INSERT INTO trim_items VALUES ('a', 'Again', NULL)")
         nothing

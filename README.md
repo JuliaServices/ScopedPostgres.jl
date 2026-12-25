@@ -89,8 +89,10 @@ the call that sent it and every `fetch` of a read in it. A row decoding error af
 that read. Outside a transaction, reads can use separate connections up to half the
 pool's limit. A `with_db_connection` block runs them in turn on its own connection.
 
-`spawn_read(f, T)` starts any function that reads and returns a `T`. In a `read_snapshot`,
-readers ready at the same time send their next queries together. Ten functions with two
+`spawn_read(f, T)` starts any function that reads and returns a `T`. Only the rows
+queried inside `f` need database decoders. Even in a trimmed program, `T` can be a
+page assembled from several queries or a dictionary. In a `read_snapshot`, readers
+ready at the same time send their next queries together. Ten functions with two
 small queries each can take two trips instead of twenty:
 
 ```julia
@@ -100,6 +102,11 @@ ScopedPostgres.read_snapshot() do
     (item = fetch(item), related = fetch(related))
 end
 ```
+
+If you store these handles in typed fields, use `ScopedPostgres.SpawnedRead{T}` for
+`spawn_read(f, T)`, `ScopedPostgres.SpawnedRow{T}` for `spawn_query(T, …)`, and
+`ScopedPostgres.SpawnedRows{T}` for `spawn_queryall(T, …)`. Fetching the last one
+returns a `Vector{T}`.
 
 A snapshot waits for its readers before it returns, even if the block throws. Once
 the block ends, a reader cannot start another reader or issue another query. Unblock

@@ -194,18 +194,21 @@ end
 
 @testset "spawned reads" begin
     SP.with_db_pool("localhost", "user", "password", "database"; limit = 4) do
-        @test fetch(SP.spawn_read(() -> 6 * 7, Int)) == 42
+        read = SP.spawn_read(() -> 6 * 7, Int)
+        @test read isa SP.SpawnedRead{Int}
+        @test @inferred(fetch(read)) == 42
+        @test_throws TypeError fetch(SP.spawn_read(() -> 42.0, Int))
         # The caller sees the read's own exception.
         @test_throws ArgumentError("bad id") fetch(SP.spawn_read(() -> throw(ArgumentError("bad id")), Int))
         # Half the pool's limit of reads (2) run at once; the next runs before spawn_read returns.
         release = Channel{Nothing}(2)
         held = [SP.spawn_read(() -> (take!(release); 1), Int) for _ in 1:2]
         third = SP.spawn_read(() -> 3, Int)
-        @test istaskdone(third.task)
-        @test !any(read -> istaskdone(read.task), held)
+        @test istaskdone(third.source)
+        @test !any(read -> istaskdone(read.source), held)
         # A read that runs before spawn_read returns still throws from fetch, not from spawn_read.
         failed = SP.spawn_read(() -> throw(ArgumentError("bad id")), Int)
-        @test istaskdone(failed.task)
+        @test istaskdone(failed.source)
         @test_throws ArgumentError("bad id") fetch(failed)
         foreach(_ -> put!(release, nothing), 1:2)
         @test sum(fetch, held) + fetch(third) == 5
@@ -216,7 +219,7 @@ end
     end
     SP.with_db_pool("localhost", "user", "password", "database"; limit = 4) do
         read = SP.spawn_read(() -> (sleep(0.05); 1), Int)
-        @test !istaskdone(read.task)
+        @test !istaskdone(read.source)
         @test fetch(read) == 1
     end
 end
@@ -377,6 +380,7 @@ else
                     items = SP.spawn_queryall(Item, "SELECT id, name, size FROM scopedpostgres_items ORDER BY id")
                     none = SP.spawn_query(Item, "SELECT id, name, size FROM scopedpostgres_items WHERE id = \$1", ("z",))
                     one = SP.spawn_query(N, "SELECT 1 AS n")
+                    @test items isa SP.SpawnedRows{Item}
                     # Held back until something needs an answer, then sent in one round trip.
                     batch = sent_with(items)
                     @test isopen(batch)
@@ -485,7 +489,10 @@ else
                 # Outside a transaction a read runs on its own.
                 @test fetch(SP.spawn_query(N, "SELECT 1 AS n")) == (n = 1,)
                 SP.with_db_connection() do
-                    @test istaskdone(SP.spawn_queryall(N, "SELECT 1 AS n").source.task)
+                    rows = SP.spawn_queryall(N, "SELECT 1 AS n")
+                    @test rows isa SP.SpawnedRows{N}
+                    @test istaskdone(rows.source)
+                    @test @inferred(fetch(rows)) == [(n = 1,)]
                 end
             end
 
@@ -584,7 +591,7 @@ else
                     SP.read_snapshot() do
                         SP.after_commit(() -> called[] = true)
                         bad = SP.spawn_read(() -> SP.query(N, "SELECT 1 / 0 AS n").n, Int)
-                        wait(bad.task; throw = false)
+                        wait(bad.source; throw = false)
                     end
                 catch e
                     e
@@ -607,7 +614,7 @@ else
                     SP.query(N, "SELECT 1 AS n")
                     error("not found")
                 end
-                @test istaskdone(abandoned[].task)
+                @test istaskdone(abandoned[].source)
                 # Its next query was refused, or dropped before it was sent.
                 @test (try fetch(abandoned[]) catch e; e end) isa Union{ArgumentError,Postgres.PostgresInterfaceError}
                 @test steps == [1]
@@ -625,7 +632,7 @@ else
                         e
                     end
                     @test SP.sqlstate(failure) == "22012"
-                    @test istaskdone(late[].task)
+                    @test istaskdone(late[].source)
                     @test_throws ArgumentError fetch(late[])
                     @test SP.current_connection() === connection
                     @test SP.query(N, "SELECT 1 AS n").n == 1
@@ -640,7 +647,7 @@ else
                 SP.transaction() do
                     for run in (f -> f(), f -> SP.read_snapshot(f))
                         read = run(() -> SP.spawn_read(() -> SP.query(N, "SELECT 1 AS n").n, Int))
-                        @test istaskdone(read.task)
+                        @test istaskdone(read.source)
                         @test fetch(read) == 1
                     end
                 end
