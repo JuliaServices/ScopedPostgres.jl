@@ -81,16 +81,15 @@ query_count() = isassigned(QUERY_COUNTER) ? QUERY_COUNTER[].statements[] : 0
 """
     round_trip_count() -> Int
 
-How many times the code inside the current [`with_query_counter`](@ref) waited for an
-answer from the database so far, or 0 outside one: once for each statement, or for all the
-reads that a transaction sent together, and twice for each transaction, to begin and end
-it. It leaves out the round trips that open a connection or prepare a write before its
-first use.
+Count one trip per statement or batch and one each to begin and end a transaction.
+Returns 0 outside [`with_query_counter`](@ref). This counts calls to the driver. It
+excludes connection setup, separate write preparation and any extra trips the driver
+needs to send a large batch.
 """
 round_trip_count() = isassigned(QUERY_COUNTER) ? QUERY_COUNTER[].round_trips[] : 0
 
 _count_query!() = isassigned(QUERY_COUNTER) && Threads.atomic_add!(QUERY_COUNTER[].statements, 1)
-_count_round_trips!(n::Int = 1) = isassigned(QUERY_COUNTER) && Threads.atomic_add!(QUERY_COUNTER[].round_trips, n)
+_count_round_trip!() = isassigned(QUERY_COUNTER) && Threads.atomic_add!(QUERY_COUNTER[].round_trips, 1)
 
 const _LIVE_POOLS = IdDict{DBPool,Nothing}()
 const _LIVE_POOLS_LOCK = ReentrantLock()
@@ -529,8 +528,10 @@ function _get_db_connection()
     isassigned(DB_CONNECTION) || error("No database connection set. Run this inside `with_db_connection` or `transaction`.")
     if in_transaction()
         tx = _TRANSACTION[]
-        _check_open(tx)
-        _send_reads!(tx)
+        @lock tx.lock begin
+            _check_open(tx)
+            _send_reads!(tx)
+        end
     end
     return DB_CONNECTION[]
 end
@@ -645,20 +646,17 @@ end
 @generated _call_pointer(::Type{F}) where {F} = :(@cfunction(_run_callback, Cvoid, (Ref{$F},)))
 _call(callback::_Callback) = ccall(callback.pointer, Cvoid, (Any,), callback.f)
 
-# Child tasks inherit the same transaction. Serialize registrations with the end
-# of the block and allocate the list only when the first callback arrives.
+# Child tasks inherit the transaction. Use the driver's connection lock so that checking
+# the scope, queuing or sending a statement and closing the scope cannot race each other.
 mutable struct _Transaction
     const lock::ReentrantLock
-    # Started by `read_snapshot`: every statement sees the same data, in whatever order they run.
     const snapshot::Bool
-    accepting::Bool
+    const owns_commit::Bool
+    ended::Bool
     callbacks::Union{Nothing,Vector{_Callback}}
-    # The reads spawned last. They are held back for as long as the batch is open.
     reads::Union{Nothing,Postgres.Batch{Postgres.PostgresStyle}}
-    # The unfinished tasks of a snapshot's `spawn_read` calls.
     const readers::Vector{Task}
-    error::Any # the database error of the last statement, otherwise nothing
-    ended::Bool # nothing may use the connection any more
+    error::Union{Nothing,Postgres.Error}
 end
 
 const _TRANSACTION = ScopedValue{_Transaction}()
@@ -692,7 +690,7 @@ function after_commit(f::F) where {F}
     tx = _TRANSACTION[]
     callback = _Callback(_call_pointer(F), f)
     @lock tx.lock begin
-        tx.accepting || throw(ArgumentError(
+        tx.owns_commit && !tx.ended || throw(ArgumentError(
             "after_commit requires an active ScopedPostgres block that controls the outer commit"))
         callbacks = tx.callbacks
         callbacks === nothing && (callbacks = tx.callbacks = _Callback[])
@@ -708,53 +706,55 @@ Run `f()` inside one database transaction on one connection: it commits when `f`
 and rolls back when `f` throws. A nested `transaction` joins the outer one. If the
 connection fails before the transaction begins, it is retried once on a fresh connection,
 unless it started inside `with_db_connection`, whose connection the retry would reuse.
-Statements inside a transaction are never retried. After a database error every later
-statement of the block throws that error again, because PostgreSQL rejects them until a
-rollback to a savepoint. A task started inside the block
-inherits the transaction's connection: finish it before the block ends, or start it with
-[`after_commit`](@ref). `mock = true` runs `f()` without a transaction.
+Statements inside a transaction are never retried. If PostgreSQL rejects a statement
+because an earlier one failed, the block reports the original error until a successful
+rollback to a savepoint. A task started inside the block inherits its connection.
+Finish the task before the block ends, or start it with [`after_commit`](@ref).
+`mock = true` runs `f()` without a transaction.
 """
 function transaction(f::F; mock::Bool=false) where {F}
     (in_transaction() || mock) && return f()
-    return _run_transaction(f, "", false)
+    return _run_transaction(f, false)
 end
 
-# Run `f()` in a new transaction that begins with `mode`, such as `"READ ONLY"`, then the
-# functions it gave to `after_commit`. `snapshot` says that `f` only reads.
-function _run_transaction(f::F, mode::String, snapshot::Bool) where {F}
-    # On a connection with an existing transaction the driver only releases a
-    # savepoint. The owner can still roll back after this block returns.
-    external = isassigned(DB_CONNECTION) && _in_transaction(DB_CONNECTION[])
-    tx = _Transaction(ReentrantLock(), snapshot, !external, nothing, nothing, Task[], nothing, false)
-    result = _commit(f, mode, tx)
-    callbacks = tx.callbacks
+function _run_transaction(f::F, snapshot::Bool) where {F}
+    result, callbacks = _commit(f, snapshot)
     callbacks === nothing || foreach(_call, callbacks)
     return result
 end
 
-function _commit(f::F, mode::String, tx::_Transaction) where {F}
+function _commit(f::F, snapshot::Bool) where {F}
+    mode = snapshot ? "ISOLATION LEVEL REPEATABLE READ READ ONLY" : ""
     for attempt in 1:2
         begun = Ref(false)
         try
             return with_db_connection(; forcenew = attempt == 2) do
                 conn = _get_db_connection()
-                DBInterface.transaction(conn; mode) do
+                # In an existing transaction the driver only releases a savepoint.
+                tx = _Transaction(conn.lock, snapshot, !_in_transaction(conn), false, nothing, nothing, Task[], nothing)
+                _count_round_trip!() # BEGIN
+                result = DBInterface.transaction(conn; mode) do
                     begun[] = true
-                    _count_round_trips!(2)
-                    result = try
-                        value = @with _TRANSACTION => tx f()
-                        _send_reads!(tx) # those that nobody has fetched
-                        value
+                    completed = false
+                    value = try
+                        answer = @with _TRANSACTION => tx f()
+                        completed = true
+                        answer
                     finally
-                        _end!(tx)
+                        _end!(tx, completed)
+                    end
+                    # COMMIT on a failed transaction would report only a rollback.
+                    if tx.error !== nothing && conn.socket.ready_status == UInt8('E')
+                        throw(tx.error)
                     end
                     # A manual ROLLBACK leaves nothing to commit. An unclosed driver
                     # transaction turns the commit into a savepoint release.
                     if tx.callbacks !== nothing && (!conn.server_in_transaction || conn.transaction_depth != 1)
                         throw(ArgumentError("leave the outer transaction open for ScopedPostgres to commit"))
                     end
-                    return result
+                    return value
                 end
+                return result, tx.callbacks
             end
         catch e
             # A connection failure during session setup or BEGIN leaves the
@@ -780,7 +780,7 @@ because PostgreSQL sets the level before a transaction's first statement.
 """
 function read_snapshot(f::F; mock::Bool=false) where {F}
     (in_transaction() || mock) && return f()
-    return _run_transaction(f, "ISOLATION LEVEL REPEATABLE READ READ ONLY", true)
+    return _run_transaction(f, true)
 end
 
 "A read started by [`spawn_read`](@ref) or [`spawn_queryall`](@ref); `fetch` returns its `T` result."
@@ -809,31 +809,29 @@ The task runs on the caller's thread: reads overlap while they wait on the
 database but never compile code at the same moment on two threads, which
 Julia 1.12's compiler does not always survive.
 
-In a [`read_snapshot`](@ref) the reads share the snapshot's connection. Each round trip
-carries the next query of every read that waits for one, so the snapshot takes about as
-many round trips as its slowest read has queries. A read that is not done when the block
-ends stops at its next query.
+In a [`read_snapshot`](@ref) the reads share the snapshot's connection. Readers ready
+at the same time send their next queries together. The snapshot waits for its readers
+before returning, even on failure. Once the block ends, further queries and new readers
+are refused. A reader must be able to finish without waiting for the snapshot to return.
 
-Elsewhere a read checks out its own pool connections, one at a time. At most
-half the pool's limit of reads run concurrently, so they never take the
-connections that requests running their queries in turn need. Past that limit,
-and inside a [`transaction`](@ref) or a [`with_db_connection`](@ref) block (whose
-connection runs one statement at a time), `f` finishes before `spawn_read` returns;
-`fetch` still returns its result or throws its exception. One exception: inside a
-transaction, `spawn_read` itself throws a database error from `f`, because PostgreSQL
-rejects the rest of the transaction after one.
+Outside a connection block, each read checks out its own connections, one at a time.
+At most half the pool's limit of reads run concurrently. Past that limit, and inside
+a read-write [`transaction`](@ref) or a [`with_db_connection`](@ref) block, `f` finishes
+before `spawn_read` returns. In a read-write transaction, `spawn_read` immediately
+throws a database error from `f`. Other errors wait for `fetch`.
 """
 function spawn_read(f::F, ::Type{T}) where {F,T}
-    if in_transaction() && _TRANSACTION[].snapshot
+    if in_transaction()
         tx = _TRANSACTION[]
-        return @lock tx.lock begin
+        @lock tx.lock begin
             _check_open(tx)
-            task = _start_task(f)
-            push!(tx.readers, task)
-            SpawnedRead{T}(task)
+            if tx.snapshot
+                task = _start_task(f)
+                push!(tx.readers, task)
+                return SpawnedRead{T}(task)
+            end
         end
-    end
-    if !isassigned(DB_CONNECTION)
+    elseif !isassigned(DB_CONNECTION)
         # Before taking a slot: outside a pool this throws, and the slot would never return.
         limit = pool_limit()
         if Threads.atomic_add!(_CONCURRENT_READS, 1) < limit ÷ 2
@@ -864,18 +862,23 @@ end
 Start a [`queryall`](@ref) without waiting for its rows; `fetch` returns them. Spawn all the
 reads a result needs before you fetch the first, so they share the wait for the database.
 
-Outside a transaction the read runs like any other [`spawn_read`](@ref), on a connection of
-its own. In a [`transaction`](@ref) or [`read_snapshot`](@ref) it stays on the transaction's
-connection and is held back, to go out in one round trip with the reads spawned before and
-after it. That happens as soon as one of them is fetched, another statement runs, or the
-block ends. They run one after another, in the order they were spawned. After a database
-error PostgreSQL rejects the rest of a transaction, so whatever sent the reads throws that
-error, and so does every `fetch` of a read sent with them.
+Outside a transaction the read runs like any other [`spawn_read`](@ref). In a
+[`transaction`](@ref) or [`read_snapshot`](@ref), queued reads run on the transaction's
+connection in the order they were spawned. Fetching one, running another statement or
+returning normally sends the batch. Only the owning transaction can send it. After
+that, `fetch` decodes buffered rows, even outside the block. If the block throws, it
+drops unsent reads. A database error is thrown by the call that sent the batch and by
+every `fetch` of a read in it.
 """
 function spawn_queryall(::Type{T}, sql::String, @nospecialize(params=nothing); retry_on_disconnect::Bool=false) where {T}
     in_transaction() || return spawn_read(() -> queryall(T, sql, params; retry_on_disconnect), Vector{T})
+    values = _normalize_params(params)
+    tx = _TRANSACTION[]
     _count_query!()
-    return SpawnedRead{Vector{T}}(_add_read!(_TRANSACTION[], Vector{T}, sql, _normalize_params(params)))
+    return @lock tx.lock begin
+        _check_open(tx)
+        SpawnedRead{Vector{T}}(_add_read!(tx, Vector{T}, sql, values))
+    end
 end
 
 "A read started by [`spawn_query`](@ref); `fetch` returns its row as a `T`, or `nothing`."
@@ -889,12 +892,14 @@ end
 Start a [`query`](@ref) as [`spawn_queryall`](@ref) does: `fetch` returns the row as a `T`,
 or `nothing` when there are no rows.
 """
-spawn_query(::Type{T}, sql::String, @nospecialize(params=nothing); retry_on_disconnect::Bool=false) where {T} =
-    SpawnedRow{T}(spawn_queryall(T, sql, params; retry_on_disconnect))
+function spawn_query(::Type{T}, sql::String, @nospecialize(params=nothing); retry_on_disconnect::Bool=false) where {T}
+    _check_row_type(T)
+    return SpawnedRow{T}(spawn_queryall(T, sql, params; retry_on_disconnect))
+end
 
 function Base.fetch(read::SpawnedRead{T}) where {T}
     source = read.source
-    source isa Task || return in_transaction() ? _fetch_held(_TRANSACTION[], source) : fetch(source)
+    source isa Task || return _fetch_held(source)
     wait(source; throw = false)
     # The read's own exception, not a TaskFailedException, decides the error response.
     istaskfailed(source) && throw(source.exception)
@@ -903,85 +908,89 @@ end
 
 Base.fetch(read::SpawnedRow) = _only_row(fetch(read.rows))
 
-# Add a statement to the reads that the transaction holds back. It runs after them.
-function _add_read!(tx::_Transaction, ::Type{T}, sql::String, params::Vector{Union{String, Missing}}) where {T}
-    conn = DB_CONNECTION[]
-    # Another task of the transaction may be sending them right now.
-    @lock conn.lock begin
-        _check_open(tx)
-        reads = _held_reads(tx)
-        reads === nothing && (reads = tx.reads = Postgres.Batch(conn; prepare = true))
-        return Postgres.queue!(reads, sql, params, T)
-    end
-end
-
-function _fetch_held(tx::_Transaction, read::Postgres.BatchResult)
-    # First let the other reads of a snapshot add their next query to the same round trip.
-    # One of them may start another, so go on until a turn adds none.
-    if _has_readers(tx)
-        batch, queued = read.batch, 0
-        while isopen(batch) && length(batch.statements) > queued
-            queued = length(batch.statements)
-            yield()
-        end
-    end
-    isopen(read.batch) && _count_round_trips!()
-    return _run_statement(() -> fetch(read), tx)
-end
-
+# The caller holds tx.lock when inspecting, extending or sending the current batch.
 function _held_reads(tx::_Transaction)
     reads = tx.reads
     return reads === nothing || !isopen(reads) ? nothing : reads
 end
 
+function _add_read!(tx::_Transaction, ::Type{T}, sql::String, params::Vector{Union{String, Missing}}) where {T}
+    reads = _held_reads(tx)
+    reads === nothing && (reads = Postgres.Batch(DB_CONNECTION[]; prepare = true))
+    read = Postgres.queue!(reads, sql, params, T)
+    tx.reads = reads
+    return read
+end
+
+function _fetch_held(read::Postgres.BatchResult)
+    batch = read.batch
+    gather = @lock batch.conn.lock begin
+        # Decoding a buffered result must not change the current transaction's error.
+        isopen(batch) || return fetch(read)
+        in_transaction() && _TRANSACTION[].lock === batch.conn.lock && _TRANSACTION[].reads === batch ||
+            throw(ArgumentError("only the transaction that queued this read can send it"))
+        !isempty(_TRANSACTION[].readers)
+    end
+    if gather
+        # Give the other readers a turn, then their children. A producer can keep
+        # queuing reads until this fetch returns, so never wait for it to stop.
+        yield()
+        isopen(batch) && yield()
+    end
+    @lock batch.conn.lock begin
+        isopen(batch) && _send_reads!(_TRANSACTION[])
+        return fetch(read)
+    end
+end
+
 function _send_reads!(tx::_Transaction)
     reads = _held_reads(tx)
     reads === nothing && return
-    _count_round_trips!()
-    _run_statement(() -> Postgres.run!(reads), tx)
+    _run_statement(() -> Postgres.run!(reads), tx, reads)
     return
 end
 
-# After an error PostgreSQL answers every statement with "current transaction is aborted",
-# until a rollback. Throw the error that caused it instead of that answer.
-function _run_statement(f::F, tx::_Transaction) where {F}
+# Record only newly executed statements. PostgreSQL rejects later statements with
+# 25P02 until a rollback, so keep the cause for all readers of a rejected batch.
+function _run_statement(f::F, tx::_Transaction, batch = nothing) where {F}
+    _count_round_trip!()
     try
         result = f()
         tx.error = nothing
         return result
     catch e
-        code = sqlstate(e)
+        e isa Postgres.Error || rethrow()
         cause = tx.error
-        code == "25P02" && cause !== nothing && throw(cause)
-        code === nothing || (tx.error = e)
+        if e.code == "25P02" && cause !== nothing
+            batch === nothing || (batch.error = cause)
+            throw(cause)
+        end
+        tx.error = e
         rethrow()
-    end
-end
-
-# Whether a `spawn_read` of the snapshot is still running, the calling one included.
-function _has_readers(tx::_Transaction)
-    @lock tx.lock begin
-        filter!(task -> !istaskdone(task), tx.readers)
-        return !isempty(tx.readers)
     end
 end
 
 _check_open(tx::_Transaction) =
     tx.ended && throw(ArgumentError("the transaction this query belongs to has ended"))
 
-# The connection goes to someone else after this. Drop the reads that were not sent, and
-# wait for the tasks that may still use it.
-function _end!(tx::_Transaction)
-    @lock tx.lock begin
-        tx.accepting = false
-        tx.ended = true
-    end
-    reads = _held_reads(tx)
-    reads === nothing || close(reads)
-    while true
-        task = @lock tx.lock (isempty(tx.readers) ? nothing : pop!(tx.readers))
-        task === nothing && return
-        wait(task; throw = false)
+# Stop accepting statements before flushing or cancelling the final batch. Never
+# wait on a task while holding the lock it needs to observe the closed scope.
+function _end!(tx::_Transaction, completed::Bool)
+    try
+        @lock tx.lock begin
+            tx.ended = true
+            if completed
+                _send_reads!(tx)
+            else
+                reads = _held_reads(tx)
+                reads === nothing || close(reads)
+            end
+        end
+    finally
+        for task in tx.readers
+            wait(task; throw = false)
+        end
+        _count_round_trip!() # COMMIT or ROLLBACK
     end
 end
 
@@ -1200,15 +1209,18 @@ function _execute_once(::Type{T}, sql::String, params::Vector{Union{String, Miss
     _count_query!()
     if in_transaction()
         tx = _TRANSACTION[]
-        _check_open(tx)
-        # Reads that the transaction holds back take this statement along on their round trip.
-        (_held_reads(tx) !== nothing || _has_readers(tx)) &&
-            return _fetch_held(tx, _add_read!(tx, T, sql, params))
-        _count_round_trips!()
-        return _run_statement(() -> execute_prepared(DB_CONNECTION[], sql, params, T), tx)
+        read = @lock tx.lock begin
+            _check_open(tx)
+            if _held_reads(tx) === nothing
+                filter!(task -> !istaskdone(task), tx.readers)
+                isempty(tx.readers) && return _run_statement(() -> execute_prepared(DB_CONNECTION[], sql, params, T), tx)
+            end
+            _add_read!(tx, T, sql, params)
+        end
+        return _fetch_held(read)
     end
-    _count_round_trips!()
     with_db_connection(; forcenew) do
+        _count_round_trip!()
         return execute_prepared(_get_db_connection(), sql, params, T)
     end
 end
@@ -1237,9 +1249,12 @@ fresh connection. Calls inside [`with_db_connection`](@ref) or [`transaction`](@
 never retry.
 """
 function query(::Type{T}, sql::String, @nospecialize(params=nothing); retry_on_disconnect::Bool=false) where {T}
-    T === Any && throw(ArgumentError("query needs a row type; use execute when you don't need the rows"))
+    _check_row_type(T)
     return _only_row(_execute(Vector{T}, sql, params, retry_on_disconnect))
 end
+
+_check_row_type(::Type{T}) where {T} =
+    T === Any && throw(ArgumentError("query needs a row type; use execute when you don't need the rows"))
 
 # Counts decoded rows, since a row constructor can itself throw a "no rows" error.
 function _only_row(rows::Vector)

@@ -20,7 +20,7 @@ it, and give it back. No connection object is passed around.
   a lost reply is opt-in.
 - Reads that don't wait for each other: `spawn_query` and `spawn_queryall` run side by
   side on a few connections, or go out in one round trip inside a transaction or snapshot.
-- A statement counter, for tests that pin how many queries a request makes.
+- Counters for the statements and round trips a request makes.
 - Written to compile with `juliac --trim`. CI builds a trimmed program and runs it.
 
 ## Install
@@ -82,15 +82,16 @@ ScopedPostgres.read_snapshot() do
 end
 ```
 
-In a `transaction` or `read_snapshot` the reads are held back and go out in one round trip
-as soon as one is fetched, another statement runs, or the block ends. They run in the order
-they were spawned. A database error in one of them ends the transaction, so the statement or
-`fetch` that sent them throws it. Outside a transaction each read runs on a connection of its
-own, at the same time as the others, up to half the pool's limit.
+In a `transaction` or `read_snapshot`, the first `fetch`, the next statement or a normal
+return sends the queued reads together, in order. Only the owning transaction can send
+them. A block that throws drops unsent reads. A database error in the batch reaches
+the call that sent it and every `fetch` of a read in it. A row decoding error affects only
+that read. Outside a transaction, reads can use separate connections up to half the
+pool's limit. A `with_db_connection` block runs them in turn on its own connection.
 
 `spawn_read(f, T)` starts any function that reads and returns a `T`. In a `read_snapshot`,
-each round trip carries the next query of every function that waits for one, so ten functions
-with two queries each take two trips instead of twenty:
+readers ready at the same time send their next queries together. Ten functions with two
+small queries each can take two trips instead of twenty:
 
 ```julia
 ScopedPostgres.read_snapshot() do
@@ -100,7 +101,15 @@ ScopedPostgres.read_snapshot() do
 end
 ```
 
-In a `transaction`, which may write, `spawn_read` runs the function before it returns.
+A snapshot waits for its readers before it returns, even if the block throws. Once
+the block ends, a reader cannot start another reader or issue another query. Unblock
+readers before leaving the block. In a read-write `transaction`, `spawn_read` runs the
+function before it returns.
+
+Inside `with_query_counter`, `query_count()` counts individual statements and
+`round_trip_count()` counts a batch as one trip, plus one each to begin and end a
+transaction. The latter excludes connection setup, separate write preparation and any
+extra trips Postgres.jl needs to send a large batch.
 
 ## After a commit
 
@@ -122,7 +131,7 @@ and use the callback to wake a worker that also checks for pending work.
 
 If the connection drops after PostgreSQL commits, the client may never see the
 reply. By default the pool returns the error. For a `SELECT` you know is safe to
-repeat, pass `retry_on_disconnect = true` to `query`, `queryall`, `execute`, or
+repeat, pass `retry_on_disconnect = true` to `query`, `queryall`, `execute`, `spawn_query`, or
 `spawn_queryall` to allow one retry on a fresh connection.
 
 ```julia
