@@ -1,7 +1,7 @@
-# Compiled with `juliac` in CI to check that the pool, typed queries, transactions,
-# snapshots, concurrent reads, schema invalidation, and the retry and error paths stay
-# trim-safe, then run against the CI database (PGHOST, PGPORT, PGUSER, PGPASSWORD,
-# PGDATABASE).
+# Compiled with `juliac` in CI to check that the pool, typed queries, transactions and
+# their `after_commit` functions, snapshots, concurrent reads, schema invalidation, and the
+# retry and error paths stay trim-safe, then run against the CI database (PGHOST, PGPORT,
+# PGUSER, PGPASSWORD, PGDATABASE).
 using ScopedPostgres
 
 const Item = @NamedTuple{id::String, name::String, size::Union{Int,Nothing}}
@@ -29,6 +29,17 @@ function run_checks()::Bool
         ScopedPostgres.query(Item, "SELECT id, name, size FROM trim_items WHERE id = 'c'") === nothing
     end
     ok &= check("transaction rolls back", rolled_back)
+    order = Int[]
+    result = ScopedPostgres.transaction() do
+        ScopedPostgres.after_commit(() -> push!(order, 1))
+        ScopedPostgres.after_commit() do
+            push!(order, 2)
+            error("callback failed")
+        end
+        ScopedPostgres.after_commit(() -> push!(order, 3))
+        42
+    end
+    ok &= check("after_commit", result == 42 && order == [1, 2, 3])
     level = ScopedPostgres.read_snapshot() do
         ScopedPostgres.query(@NamedTuple{level::String},
             "SELECT current_setting('transaction_isolation') AS level").level

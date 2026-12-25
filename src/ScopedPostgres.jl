@@ -602,10 +602,76 @@ function __init__()
     atexit(drain!)
 end
 
-const IN_TRANSACTION = ScopedValue{Bool}(false)
+# A trimmed program cannot dispatch on an arbitrary function from a list. Keep the
+# function alive alongside a pointer to the specialization that knows its type.
+struct _Callback
+    pointer::Ptr{Cvoid}
+    f::Any
+end
+
+function _run_callback(f::F) where {F}
+    try
+        f()
+    catch e
+        # Neither the function nor a failing logger may throw across @cfunction.
+        try
+            @error "a function given to after_commit failed" error = error_brief(e)
+        catch
+        end
+    end
+    return nothing
+end
+
+@generated _call_pointer(::Type{F}) where {F} = :(@cfunction(_run_callback, Cvoid, (Ref{$F},)))
+_call(callback::_Callback) = ccall(callback.pointer, Cvoid, (Any,), callback.f)
+
+# Child tasks inherit the same transaction. Serialize registrations with the end
+# of the block and allocate the list only when the first callback arrives.
+mutable struct _Transaction
+    const lock::ReentrantLock
+    accepting::Bool
+    callbacks::Union{Nothing,Vector{_Callback}}
+end
+
+const _TRANSACTION = ScopedValue{_Transaction}()
 
 "Whether the current task is inside a [`transaction`](@ref) (or a [`read_snapshot`](@ref))."
-in_transaction() = IN_TRANSACTION[]
+in_transaction() = isassigned(_TRANSACTION)
+
+"""
+    after_commit(f) -> nothing
+
+Run `f()` after PostgreSQL confirms the outermost [`transaction`](@ref) or
+[`read_snapshot`](@ref) committed, before that call returns. A rollback, failed commit
+or lost commit reply skips the callbacks. Outside a transaction, run `f()` immediately.
+In either case, exceptions from `f` go to Julia's `@error` logger and the next
+callback still runs.
+
+Callbacks run in registration order, outside the transaction. Queries in a callback
+or a task it starts check out their own connections unless an enclosing
+[`with_db_connection`](@ref) still holds one. Finish such tasks before that block ends.
+
+Register callbacks before the transaction block ends. A late registration from a
+child task throws `ArgumentError`, as does registration when raw SQL or the driver
+controls the outer transaction.
+"""
+function after_commit(f::F) where {F}
+    if !in_transaction()
+        isassigned(DB_CONNECTION) && _in_transaction(DB_CONNECTION[]) &&
+            throw(ArgumentError("after_commit requires ScopedPostgres to manage the outer transaction"))
+        return _run_callback(f)
+    end
+    tx = _TRANSACTION[]
+    callback = _Callback(_call_pointer(F), f)
+    @lock tx.lock begin
+        tx.accepting || throw(ArgumentError(
+            "after_commit requires an active ScopedPostgres block that controls the outer commit"))
+        callbacks = tx.callbacks
+        callbacks === nothing && (callbacks = tx.callbacks = _Callback[])
+        push!(callbacks, callback)
+    end
+    return nothing
+end
 
 """
     transaction(f; mock = false)
@@ -615,25 +681,46 @@ and rolls back when `f` throws. A nested `transaction` joins the outer one. If t
 connection fails before the transaction begins, it is retried once on a fresh connection,
 unless it started inside `with_db_connection`, whose connection the retry would reuse.
 Statements inside a transaction are never retried. A task started inside the block
-inherits the transaction's connection: finish it before the block ends.
-`mock = true` runs `f()` without a transaction.
+inherits the transaction's connection: finish it before the block ends, or start it with
+[`after_commit`](@ref). `mock = true` runs `f()` without a transaction.
 """
 function transaction(f::F; mock::Bool=false) where {F}
-    (IN_TRANSACTION[] || mock) && return f()
+    (in_transaction() || mock) && return f()
     return _run_transaction(f, "")
 end
 
-# Run `f()` in a new transaction that begins with `mode`, such as `"READ ONLY"`.
+# Run `f()` in a new transaction that begins with `mode`, such as `"READ ONLY"`, then the
+# functions it gave to `after_commit`.
 function _run_transaction(f::F, mode::String) where {F}
+    # On a connection with an existing transaction the driver only releases a
+    # savepoint. The owner can still roll back after this block returns.
+    external = isassigned(DB_CONNECTION) && _in_transaction(DB_CONNECTION[])
+    tx = _Transaction(ReentrantLock(), !external, nothing)
+    result = _commit(f, mode, tx)
+    callbacks = tx.callbacks
+    callbacks === nothing || foreach(_call, callbacks)
+    return result
+end
+
+function _commit(f::F, mode::String, tx::_Transaction) where {F}
     for attempt in 1:2
         begun = Ref(false)
         try
-            return @with IN_TRANSACTION => true begin
-                with_db_connection(; forcenew = attempt == 2) do
-                    DBInterface.transaction(_get_db_connection(); mode) do
-                        begun[] = true
-                        return f()
+            return with_db_connection(; forcenew = attempt == 2) do
+                conn = _get_db_connection()
+                DBInterface.transaction(conn; mode) do
+                    begun[] = true
+                    result = try
+                        @with _TRANSACTION => tx f()
+                    finally
+                        @lock tx.lock tx.accepting = false
                     end
+                    # A manual ROLLBACK leaves nothing to commit. An unclosed driver
+                    # transaction turns the commit into a savepoint release.
+                    if tx.callbacks !== nothing && (!conn.server_in_transaction || conn.transaction_depth != 1)
+                        throw(ArgumentError("leave the outer transaction open for ScopedPostgres to commit"))
+                    end
+                    return result
                 end
             end
         catch e
@@ -659,7 +746,7 @@ a write between them could otherwise leave half old and half new. Inside a
 because PostgreSQL sets the level before a transaction's first statement.
 """
 function read_snapshot(f::F; mock::Bool=false) where {F}
-    (IN_TRANSACTION[] || mock) && return f()
+    (in_transaction() || mock) && return f()
     return _run_transaction(f, "ISOLATION LEVEL REPEATABLE READ READ ONLY")
 end
 
@@ -708,7 +795,7 @@ function spawn_read(f::F, ::Type{T}) where {F,T}
     wait(read.task; throw = false)
     # After a database error PostgreSQL rejects every later statement of the transaction,
     # so report this error now rather than let the caller's next statement fail in its place.
-    if IN_TRANSACTION[] && istaskfailed(read.task)
+    if in_transaction() && istaskfailed(read.task)
         e = read.task.exception
         sqlstate(e) === nothing || throw(e)
     end
@@ -1000,7 +1087,7 @@ end
 # in one round trip. For other statements, a separate prepare on a cache
 # miss lets us safely replace a dead idle connection before sending Execute.
 function execute_prepared(conn::PgConnection, sql::String, params, ::Type{T}) where {T}
-    IN_TRANSACTION[] || _is_select(sql) || _prepare_first(conn, sql)
+    in_transaction() || _is_select(sql) || _prepare_first(conn, sql)
     return DBInterface.execute(conn, sql, params, T; prepare = true)
 end
 
